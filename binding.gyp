@@ -45,8 +45,14 @@
           # and Node's own macOS binaries require 11.0 from Node 20 on, so
           # nothing that can run this can be older. scripts/assert-runtime-baseline.sh
           # checks the result.
+          #
+          # GCC_ENABLE_CPP_EXCEPTIONS: the cflags_cc! above only reaches the
+          # make generator, and on macOS node-gyp passes -fno-exceptions from
+          # this setting instead. Exceptions stay on, as on Linux, so that the
+          # code chDB calls back into can catch everything before it returns.
           "xcode_settings": {
-            "MACOSX_DEPLOYMENT_TARGET": "11.0"
+            "MACOSX_DEPLOYMENT_TARGET": "11.0",
+            "GCC_ENABLE_CPP_EXCEPTIONS": "YES"
           }
         }]
       ]
