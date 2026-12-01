@@ -2,7 +2,7 @@
 
 The direct Arrow APIs let you query in-memory Arrow data, read typed results,
 and insert batches without Arrow IPC. They require chdb-core v26.11.0-rc.3
-or newer; this release pins v26.11.1 in its matching npm platform packages.
+or newer; this release pins v26.11.2-rc.3 in its matching npm platform packages.
 
 Arrow Inter-Process Communication (IPC) encodes data as a byte stream or file. The direct APIs here exchange in-memory Arrow buffers and batches with the native engine instead; they may still copy data while converting it. A `RecordBatch` is a typed group of columnar rows, and a reader supplies successive batches.
 
