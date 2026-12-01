@@ -181,6 +181,41 @@ jobs:
       - name: Test (v2 mocha + v3 vitest)
         run: npm run test:all
 
+  # The addon finds the scalar function ABI (chdb-core v26.11.2-rc.3) at run time
+  # and mirrors its options struct, so the same source still builds against an
+  # older chdb.h and runs against an older libchdb. This builds it against the
+  # last release without the ABI and checks both halves of that: everything else
+  # works, and registering a function reports CHDB_ABI. The scalar function suite
+  # runs that side when CHDB_TEST_SCALAR_FUNCTION_ABI is absent; the matrix above
+  # runs the rest of it against the pin.
+  older-engine:
+    runs-on: ubuntu-latest
+    env:
+      CHDB_ENGINE_VERSION: v26.11.1
+      CHDB_TEST_SCALAR_FUNCTION_ABI: absent
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+          cache: npm
+      - name: Install JS deps (no compile-on-install)
+        run: npm install --ignore-scripts
+      - name: Fetch libchdb v26.11.1 and its chdb.h
+        run: npm run libchdb
+      - name: Build (addon + dist)
+        run: npm run build
+      - name: Exercise the freshly built addon (not the published prebuilt)
+        shell: bash
+        run: rm -rf node_modules/@chdb/lib-*
+      - name: The engine works, and scalar functions report CHDB_ABI
+        run: |
+          npm test
+          npx vitest run test/v3/scalar-function.test.ts test/v3/smoke.test.ts test/v3/async.test.ts test/v3/stream.test.ts
+
   runtimes:
     # Best-effort smoke that the N-API binary loads under Bun and Deno.
     runs-on: ubuntu-latest
@@ -198,6 +233,19 @@ jobs:
       - uses: oven-sh/setup-bun@v2
       - name: Bun smoke
         run: bun -e "const {query}=require('./index.js'); if(query('SELECT 1','CSV').trim()!=='1') process.exit(1); console.log('bun ok')"
+      - name: Bun scalar function smoke
+        # A thread-safe function and a helper thread per synchronous call,
+        # under another runtime's N-API.
+        run: |
+          cat > bun-scalar.mjs <<'EOF'
+          import { createRequire } from 'node:module'
+          const m = createRequire(import.meta.url)('./index.js')
+          m.registerScalarFunction({ name: 'bun_inc', parameterTypes: ['Int64'], returnType: 'Int64', rowFunction: (x) => x + 1n })
+          if (m.query('SELECT sum(bun_inc(toInt64(number))) FROM numbers(100000) SETTINGS max_threads=4', 'CSV').trim() !== '5000050000') process.exit(1)
+          if ((await m.queryAsync('SELECT bun_inc(41)', { format: 'CSV' })).text().trim() !== '42') process.exit(1)
+          console.log('bun scalar function ok')
+          EOF
+          bun bun-scalar.mjs
       - uses: denoland/setup-deno@v2
         with:
           deno-version: vx.x.x
@@ -206,9 +254,13 @@ jobs:
           # newer Deno dropped `deno run -e`; run a script file instead (the
           # relative import resolves from this file's dir = the repo root)
           cat > deno-smoke.mjs <<'EOF'
-          import { query } from './index.mjs'
+          import { query, queryAsync, registerScalarFunction } from './index.mjs'
           if (query('SELECT 1', 'CSV').trim() !== '1') Deno.exit(1)
           console.log('deno ok')
+          registerScalarFunction({ name: 'deno_inc', parameterTypes: ['Int64'], returnType: 'Int64', rowFunction: (x) => x + 1n })
+          if (query('SELECT sum(deno_inc(toInt64(number))) FROM numbers(100000) SETTINGS max_threads=4', 'CSV').trim() !== '5000050000') Deno.exit(1)
+          if ((await queryAsync('SELECT deno_inc(41)', { format: 'CSV' })).text().trim() !== '42') Deno.exit(1)
+          console.log('deno scalar function ok')
           EOF
           deno run --allow-read --allow-ffi --allow-env deno-smoke.mjs
 

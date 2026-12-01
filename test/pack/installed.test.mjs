@@ -12,7 +12,7 @@
 // vitest), NOT from the repo — see .github/workflows verify job.
 
 import { describe, it, expect } from 'vitest'
-import { query, queryAsync, Session, version } from 'chdb'
+import { query, queryAsync, Session, version, registerScalarFunction, dropScalarFunction } from 'chdb'
 
 // Run cases sequentially. The suite mixes the standalone default connection
 // (`version()`, `query()`, `queryAsync()`) with a `Session` that binds its
@@ -49,6 +49,19 @@ describe.sequential('installed chdb package', () => {
       expect(streamed).toEqual(['1', '2'])
     } finally {
       s.close()
+    }
+  })
+
+  it('calls a scalar function written in JS, from a sync and an async query', async () => {
+    registerScalarFunction({
+      name: 'installed_upper', parameterTypes: ['String'], returnType: 'String',
+      rowFunction: (s) => s.toUpperCase(),
+    })
+    try {
+      expect(query("SELECT installed_upper('abc')", 'CSV').trim()).toBe('"ABC"')
+      expect((await queryAsync("SELECT installed_upper('def')", { format: 'CSV' })).text().trim()).toBe('"DEF"')
+    } finally {
+      dropScalarFunction('installed_upper')
     }
   })
 
