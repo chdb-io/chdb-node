@@ -245,6 +245,12 @@ describe.skipIf(withoutAbi)('scalar functions', () => {
       register({ name: 'js_text', parameterTypes: ['String'], returnType: 'Int64', rowFunction: (s: string) => BigInt(s.length) })
       expect(thrown(() => csv("SELECT js_text(unhex('FF'))")).message)
         .toMatch(/not valid UTF-8.*CHDB_SCALAR_FUNCTION_BINARY_STRINGS/)
+      // A FixedString keeps the NUL bytes that pad it, and is held to UTF-8 the same way.
+      register({ name: 'js_fixed_text', parameterTypes: ['FixedString(3)'], returnType: 'String', rowFunction: (s: string) => JSON.stringify(s) })
+      expect(csv("SELECT js_fixed_text(toFixedString('a', 3)), js_fixed_text(toFixedString('hé', 3))"))
+        .toBe('"""a\\u0000\\u0000""","""hé"""')
+      expect(thrown(() => csv("SELECT js_fixed_text(toFixedString(unhex('FF00FF'), 3))")).message)
+        .toContain('argument 1 holds a FixedString that is not valid UTF-8; register the function with binaryStrings')
     })
 
     it('converts results back to every supported type', () => {
@@ -579,6 +585,84 @@ describe.skipIf(withoutAbi)('scalar functions', () => {
         'main->worker 14999850000', 'worker->main 9999900000',
         'both main 224999250000', 'both worker 24999750000', 'after exit true', '',
       ])
+    })
+
+    it('releases a worker\'s function on the worker when another thread drops it', () => {
+      const child = runScript(`
+        const { Worker } = require('node:worker_threads');
+        const m = require('./index.js');
+        const s = new m.Session();
+        const w = new Worker(\`
+          const { parentPort, workerData } = require('node:worker_threads');
+          const m = require('./index.js');
+          const native = require('./build/Release/chdb_node.node');
+          const s = new m.Session(workerData);
+          s.registerScalarFunction({ name: 'worker_owned', parameterTypes: ['Int64'], returnType: 'Int64', rowFunction: (x) => x });
+          parentPort.on('message', () => parentPort.postMessage(native.ScalarFunctionStats()));
+          parentPort.postMessage('ready');
+        \`, { eval: true, workerData: s.path });
+        const reply = () => new Promise((resolve) => w.once('message', resolve));
+        (async () => {
+          try {
+            await reply();
+            w.postMessage('stats');
+            const before = await reply();
+            console.log('query', s.query('SELECT worker_owned(5)', 'CSV').trim());
+            m.dropScalarFunction('worker_owned');
+            // The worker deletes the reference on its own thread, on its next turn.
+            let after;
+            for (let i = 0; i < 50; i++) {
+              w.postMessage('stats');
+              after = await reply();
+              if (after.released > before.released) break;
+              await new Promise((resolve) => setTimeout(resolve, 20));
+            }
+            console.log('released', after.released - before.released, 'live', after.live - before.live);
+            await w.terminate();
+          } finally { s.close(); await m.drainPending() }
+        })().catch((e) => { console.error(e); process.exitCode = 1 });
+      `)
+      expect(child.stderr).toBe('')
+      expect(child.status).toBe(0)
+      expect(child.stdout).toBe('query 5\nreleased 1 live -1\n')
+    })
+
+    it('cancels a stream that runs a worker\'s function while the worker keeps querying', () => {
+      const child = runScript(`
+        const { Worker } = require('node:worker_threads');
+        const m = require('./index.js');
+        const s = new m.Session();
+        const w = new Worker(\`
+          const { parentPort, workerData } = require('node:worker_threads');
+          const m = require('./index.js');
+          const s = new m.Session(workerData);
+          s.registerScalarFunction({ name: 'worker_slow', parameterTypes: ['UInt64'], returnType: 'UInt64',
+            batchFunction: ([xs]) => { const t = Date.now(); while (Date.now() - t < 2); return xs } });
+          let stop = false;
+          const spin = () => { if (!stop) s.queryAsync('SELECT 1').then(() => setImmediate(spin), () => setImmediate(spin)) };
+          for (let i = 0; i < 4; i++) spin();
+          parentPort.on('message', () => { stop = true; parentPort.postMessage('stopped') });
+          parentPort.postMessage('ready');
+        \`, { eval: true, workerData: s.path });
+        const reply = () => new Promise((resolve) => w.once('message', resolve));
+        (async () => {
+          try {
+            await reply();
+            for (let round = 0; round < 10; round++) {
+              const reader = s.queryArrowStream('SELECT worker_slow(number) AS v FROM numbers(100000000) SETTINGS max_block_size = 1000, max_threads = 4');
+              let batches = 0;
+              for await (const _ of reader) if (++batches === 2) break;
+              await m.drainPending();
+            }
+            w.postMessage('stop');
+            console.log(await reply());
+            await w.terminate();
+          } finally { s.close(); await m.drainPending() }
+        })().catch((e) => { console.error(e); process.exitCode = 1 });
+      `)
+      expect(child.stderr).toBe('')
+      expect(child.status).toBe(0)
+      expect(child.stdout).toBe('stopped\n')
     })
 
     it('fails a query whose function belongs to a terminated worker, and survives it', () => {

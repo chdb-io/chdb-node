@@ -51,21 +51,30 @@ position:
 - A synchronous entry point that can wait for engine threads runs its chDB call
   on a helper thread (`callChdb`) whenever its environment owns a function chDB
   can still call, and the JS thread serves the queue until the call returns.
+  The helper is kept between calls, so the engine sets up its per-thread state
+  once rather than for every query.
   That covers the call's own query and anything it waits behind, such as an
   async query holding the same connection, a stream being cancelled, or a
   connection being closed. Two Workers can each run synchronous queries that
   call the other's functions, since each serves its own queue while it waits.
   An environment that owns no function calls chDB directly: nothing waits for
   its thread.
+- No thread holds the connection registry's lock while it waits for a query.
+  Closing a connection waits for whatever runs on it, and cancelling a stream
+  for its query, so both happen after the registry has been updated and the
+  lock released; the connection keeps its data directory bound until it is
+  gone. Otherwise a thread that a function needs could block on that lock,
+  just by starting a query, while the close waited for the function.
 - A function's JS cannot call chDB at all: every export that reaches it refuses
   while a function runs, because it would wait for the query that is waiting
   for the function.
 - A call never waits for a thread that will not serve it. When a Worker exits,
   its queue fails every waiting call and its functions are dropped; at process
   exit (`'exit'`, then the atexit backstop) the same happens before any
-  connection is closed or the engine stopped; a call that arrives on the JS
-  thread itself, or while the helper thread could not be started, fails at
-  once.
+  connection is closed or the engine stopped, and the backstop lets a
+  synchronous call still on a helper thread finish with its connection first;
+  a call that arrives on the JS thread itself, or while the helper thread could
+  not be started, fails at once.
 
 What remains is a JS thread blocked by something else: a long JS loop or
 `Atomics.wait` delays the queries that need its functions until it returns.
@@ -76,7 +85,8 @@ What remains is a JS thread blocked by something else: a long JS loop or
   addon copies each child's buffers (validity, values, offsets and data,
   rebased to bit and row 0) into new ArrayBuffers before any JS runs, so
   nothing JS keeps — a binary string view, say — points into chDB's memory once
-  the callback returns.
+  the callback returns. chDB checks a `String` argument's UTF-8; a
+  `FixedString` arrives as raw bytes, so the dispatcher checks it instead.
 - **Results.** The dispatcher returns typed arrays. The addon checks their
   sizes against the row count and copies them into a block that the result
   `ArrowArray` owns; its release callback frees it on whichever thread chDB

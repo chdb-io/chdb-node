@@ -163,6 +163,10 @@ function messageOf(error: unknown): string {
   return String(error)
 }
 
+// chDB validates a String argument's UTF-8 itself, but a FixedString arrives
+// as raw bytes, so it is checked here instead of being decoded lossily.
+const utf8 = new TextDecoder('utf-8', { fatal: true })
+
 const MS_PER_DAY = 86_400_000
 const INT64_MIN = -(2n ** 63n)
 const INT64_MAX = 2n ** 63n - 1n
@@ -175,7 +179,7 @@ function floorDiv(value: bigint, divisor: bigint): bigint {
 
 // One argument column as JS values, decided by the Arrow format chDB sent:
 // the declared type picked it, and the format alone says how to read it.
-function decodeColumn(column: NativeColumn, rows: number, binaryStrings: boolean): unknown[] {
+function decodeColumn(column: NativeColumn, rows: number, binaryStrings: boolean, index: number): unknown[] {
   const [format, nullCount, validityBuffer, valuesBuffer, dataBuffer] = column
   const out = new Array<unknown>(rows)
   const valid = nullCount !== 0 && validityBuffer ? new Uint8Array(validityBuffer) : null
@@ -220,12 +224,18 @@ function decodeColumn(column: NativeColumn, rows: number, binaryStrings: boolean
         for (let r = 0; r < rows; r++) {
           if (isNull(r)) { out[r] = null; continue }
           const value = data.subarray(r * width, (r + 1) * width)
-          out[r] = binaryStrings ? value : value.toString('utf8')
+          if (binaryStrings) { out[r] = value; continue }
+          try {
+            out[r] = utf8.decode(value)
+          } catch {
+            throw new Error(`argument ${index + 1} holds a FixedString that is not valid UTF-8; register the ` +
+                            'function with binaryStrings to receive it as a Uint8Array')
+          }
         }
         break
       }
       const timestamp = /^ts([smun]):/.exec(format)
-      if (!timestamp) throw new Error(`unexpected Arrow format '${format}' for an argument`)
+      if (!timestamp) throw new Error(`argument ${index + 1} arrived as unexpected Arrow format '${format}'`)
       const unit = timestamp[1]
       read(new BigInt64Array(valuesBuffer), (v: bigint) => new Date(
         unit === 's' ? Number(v) * 1000
@@ -377,7 +387,7 @@ export function prepareScalarFunction(definition: ScalarFunctionDefinition): Pre
 
   const dispatch = (columns: NativeColumn[], rows: number): NativeResult | string => {
     try {
-      const args = columns.map((column) => decodeColumn(column, rows, binaryStrings))
+      const args = columns.map((column, i) => decodeColumn(column, rows, binaryStrings, i))
       if (batchFunction) {
         const results = batchFunction(args, rows)
         if (isThenable(results)) {

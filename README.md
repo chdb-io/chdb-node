@@ -216,15 +216,16 @@ integers and the rest — are not supported for now and are refused at
 registration with a `TypeError` naming the type. An argument of another type
 that converts without loss, such as an `Int32` for an `Int64`, arrives
 converted. `numbers()` produces `UInt64`, which might not fit an `Int64`, so
-cast it with `toInt64(number)`.
+cast it with `toInt64(number)`. A `FixedString(N)` argument keeps the NUL bytes
+that pad it to N bytes.
 
-A `Date` holds milliseconds: `DateTime64` arguments lose the digits beyond
-them (rounded down), and `DateTime` or `DateTime64` with fewer digits drop the
-excess of a result. A date or time outside the return type's range is clamped,
-as `CAST` clamps it. A thrown error fails the query with the error's message,
-as a `ChdbQueryError` with ClickHouse code 754, and so does a result of the
-wrong type, `null` for a type that is not `Nullable`, or a `Promise`: a
-function runs synchronously.
+A `Date` holds milliseconds: a `DateTime64` argument loses any digits beyond
+them (rounded down), and a `DateTime` result, or a `DateTime64` one with fewer
+than three digits, drops the milliseconds it cannot hold. A date or time
+outside the return type's range is clamped, as `CAST` clamps it. A thrown
+error fails the query with the error's message, as a `ChdbQueryError` with
+ClickHouse code 754, and so does a result of the wrong type, `null` for a type
+that is not `Nullable`, or a `Promise`: a function runs synchronously.
 
 The options:
 
@@ -238,7 +239,7 @@ The options:
   it per row, as for a random or counter function.
 - **`binaryStrings`**: `String` and `FixedString` arguments arrive as
   `Uint8Array` (Node `Buffer`) bytes instead of strings. Without it a `String`
-  that is not valid UTF-8 fails the query.
+  or `FixedString` that is not valid UTF-8 fails the query.
 
 **Threads.** A function runs on the JS thread that registered it: the main
 thread, or the `worker_threads` Worker. chDB calls it from several engine

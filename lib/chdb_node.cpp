@@ -85,12 +85,16 @@ char * QueryWithConnection(ChdbConnection conn, const char * query, const char *
 // worker_threads can mutate this process-wide registry concurrently. g_reg_mu
 // serializes those changes. libuv query workers only touch retained handles.
 struct Registry {
-  std::string boundKey;                  // path the EmbeddedServer is bound to (valid while !conns.empty())
+  std::string boundKey;                  // path the EmbeddedServer is bound to (valid while !conns.empty() || closing)
   std::set<chdb_connection *> conns;     // every live connection (sessions + the default)
   chdb_connection *defaultConn = nullptr; // the lazy in-memory default (key ""), if up
+  // Connections taken out of conns whose chdb_close_conn is still running,
+  // without g_reg_mu (see close_unregistered). They keep the path bound.
+  size_t closing = 0;
 };
 static Registry g_reg;
 static std::mutex g_reg_mu;
+static std::condition_variable g_reg_closed; // closing dropped to zero
 static std::unordered_map<chdb_connection *, napi_env> g_conn_owner;
 // A C Stream borrows JS buffers from its owning isolate. Core exposes names
 // process-wide, so do not allow another isolate to open a connection while
@@ -205,6 +209,11 @@ static chdb_connection *open_raw(const std::string &path,
 // wait for the query that is waiting for it. A task whose environment can no
 // longer run it fails instead of waiting: when a Worker exits, at process
 // exit, or when the thread-safe function cannot be called.
+//
+// Code added later has to keep two rules for this to hold: a call from a JS
+// thread that can wait for a query goes through callChdb, and nothing holds
+// g_reg_mu while a call waits for a query, because the thread a function
+// needs may be blocked on that lock meanwhile (see close_unregistered).
 //===--------------------------------------------------------------------===//
 class ScalarFunctionHost;
 
@@ -259,23 +268,61 @@ struct ScalarFunctionScope {
   ScalarFunctionScope & operator=(const ScalarFunctionScope &) = delete;
 };
 
-// The query runs here instead of on the JS thread. libuv gives its pool
-// threads 8 MiB of stack, and a query should not get less on this path.
-static void * runEngineCallThread(void * task) {
-  (*static_cast<std::function<void()> *>(task))();
-  return nullptr;
+// Synchronous calls into chDB running on helper threads. Node joins its own
+// threads before exit but knows nothing of these, so the exit paths wait for
+// them before closing a connection one of them may still be using. Allocated
+// once and never freed: an atexit handler reads it.
+struct EngineCalls {
+  std::mutex mu;
+  std::condition_variable idle;
+  int running = 0;
+};
+
+static EngineCalls & engineCalls() {
+  static auto * calls = new EngineCalls;
+  return *calls;
 }
 
-static bool startEngineCallThread(pthread_t & thread, std::function<void()> & task) {
+static void beginEngineCall() {
+  std::lock_guard<std::mutex> lock(engineCalls().mu);
+  ++engineCalls().running;
+}
+
+static void endEngineCall() {
+  std::lock_guard<std::mutex> lock(engineCalls().mu);
+  if (--engineCalls().running == 0) engineCalls().idle.notify_all();
+}
+
+static bool engineCallsRunning() {
+  std::lock_guard<std::mutex> lock(engineCalls().mu);
+  return engineCalls().running > 0;
+}
+
+static void waitForEngineCalls() {
+  std::unique_lock<std::mutex> lock(engineCalls().mu);
+  engineCalls().idle.wait(lock, [] { return engineCalls().running == 0; });
+}
+
+// libuv gives its pool threads 8 MiB of stack, and a query run on a helper
+// thread should not get less than one run on the async path.
+static bool startEngineThread(pthread_t & thread, void * (*run)(void *), void * argument) {
   pthread_attr_t attr;
   if (pthread_attr_init(&attr) != 0) return false;
   pthread_attr_setstacksize(&attr, 8u << 20);
-  const bool started = pthread_create(&thread, &attr, runEngineCallThread, &task) == 0;
+  const bool started = pthread_create(&thread, &attr, run, argument) == 0;
   pthread_attr_destroy(&attr);
   return started;
 }
 
 class ScalarFunctionHost {
+  // A synchronous call handed to a helper thread. It lives on the JS thread's
+  // stack in runServing.
+  struct EngineCall {
+    ScalarFunctionHost * host;
+    std::function<void()> body;  // makes the chDB call and keeps its result
+    bool finished = false;
+  };
+
 public:
   explicit ScalarFunctionHost(Napi::Env env)
       : env_(env), jsThread_(std::this_thread::get_id()),
@@ -303,17 +350,17 @@ public:
   // Engine thread: queue the call and wait until the JS thread has run it.
   bool call(ScalarCall & call) {
     std::unique_lock<std::mutex> lock(mu_);
-    if (!alive_) return answer(call, closedMessage(call.function->name));
+    if (!alive_) return fail(call, closedMessage(call.function->name));
     if (std::this_thread::get_id() == jsThread_ || runningInline_) {
-      return answer(call, "scalar function '" + call.function->name + "' was called while its JavaScript "
-                          "thread was blocked in chDB, and waiting for it would never end");
+      return fail(call, "scalar function '" + call.function->name + "' was called while its JavaScript "
+                        "thread was blocked in chDB, and waiting for it would never end");
     }
     calls_.push_back(&call);
     work_.notify_all();
     if (!wakeLocked() && servicing_ == 0) {
       calls_.pop_back();
-      return answer(call, "scalar function '" + call.function->name + "' cannot reach the JavaScript thread "
-                          "that registered it");
+      return fail(call, "scalar function '" + call.function->name + "' cannot reach the JavaScript thread "
+                        "that registered it");
     }
     call.doneCv.wait(lock, [&call] { return call.done; });
     return !call.failed;
@@ -332,10 +379,7 @@ public:
         return;
       }
     }
-    // The environment is gone, and with it the only thread allowed to delete
-    // the reference.
-    function->dispatch.SuppressDestruct();
-    delete function;
+    forget(function);
   }
 
   // JS thread: delete the references of functions chDB destroyed meanwhile.
@@ -344,13 +388,9 @@ public:
     {
       std::lock_guard<std::mutex> lock(mu_);
       if (!alive_) return;
-      released.swap(released_);
-      liveFunctions_ -= released.size();
+      released = takeReleasedLocked();
     }
-    for (ScalarFunction * function : released) {
-      delete function;
-      ++g_scalar_released;
-    }
+    deleteReleased(released);
   }
 
   // JS thread, from its event loop.
@@ -360,14 +400,13 @@ public:
     serveLocked(lock);
   }
 
-  // JS thread: run body on a helper thread, serving tasks until it returns.
+  // JS thread: run body on the helper thread, serving tasks until it returns.
   template <typename F>
   auto runServing(F && body) -> decltype(body()) {
     using Result = decltype(body());
     std::optional<std::conditional_t<std::is_void_v<Result>, bool, Result>> result;
     std::exception_ptr failure;
-    bool finished = false;
-    std::function<void()> task = [&] {
+    EngineCall call{this, [&] {
       try {
         if constexpr (std::is_void_v<Result>) {
           body();
@@ -378,29 +417,40 @@ public:
       } catch (...) {
         failure = std::current_exception();
       }
-      std::lock_guard<std::mutex> lock(mu_);
-      finished = true;
-      work_.notify_all();
-    };
-    pthread_t thread;
-    if (startEngineCallThread(thread, task)) {
-      std::unique_lock<std::mutex> lock(mu_);
-      ++servicing_;
-      while (true) {
-        serveLocked(lock);
-        if (finished) break;
-        work_.wait(lock, [&] { return finished || !alive_ || !calls_.empty() || !released_.empty(); });
-      }
-      --servicing_;
-      lock.unlock();
-      pthread_join(thread, nullptr);
+    }};
+    beginEngineCall();
+    std::unique_lock<std::mutex> lock(mu_);
+    pthread_t temporary;
+    bool onTemporary = false;
+    if (!helperBusy_ && (helperStarted_ || startHelperLocked())) {
+      helperBusy_ = true;
+      helperCall_ = &call;
+      helperWake_.notify_one();
+    } else if (startEngineThread(temporary, runTemporaryCall, &call)) {
+      // The helper is in a call already: this one started while serving it,
+      // from a finalizer.
+      onTemporary = true;
     } else {
       // No thread to run it on, so it blocks this one: fail the calls that
       // arrive meanwhile instead of letting them wait for it.
-      setRunningInline(true);
-      task();
-      setRunningInline(false);
+      runningInline_ = true;
+      lock.unlock();
+      call.body();
+      endEngineCall();
+      lock.lock();
+      runningInline_ = false;
+      call.finished = true;
     }
+    ++servicing_;
+    while (true) {
+      serveLocked(lock);
+      if (call.finished) break;
+      // Once shut down there is nothing left to serve, only the call to wait for.
+      work_.wait(lock, [&] { return call.finished || (alive_ && (!calls_.empty() || !released_.empty())); });
+    }
+    --servicing_;
+    lock.unlock();
+    if (onTemporary) pthread_join(temporary, nullptr);
     if (failure) std::rethrow_exception(failure);
     if constexpr (!std::is_void_v<Result>) return std::move(*result);
   }
@@ -413,19 +463,28 @@ public:
       std::lock_guard<std::mutex> lock(mu_);
       if (!alive_) return;
       alive_ = false;
-      for (ScalarCall * call : calls_) answerClosed(*call);
+      for (ScalarCall * call : calls_) closeLocked(*call);
       // A call whose JS is still running ran into the shutdown from inside,
       // e.g. by calling process.exit(); it will not return to answer.
-      for (ScalarCall * call : executing_) answerClosed(*call);
+      for (ScalarCall * call : executing_) closeLocked(*call);
       calls_.clear();
       executing_.clear();
-      released.swap(released_);
+      released = takeReleasedLocked();
       if (releaseWake) wake_.Release();
     }
-    for (ScalarFunction * function : released) {
-      function->dispatch.SuppressDestruct();
-      delete function;
+    for (ScalarFunction * function : released) forget(function);
+  }
+
+  // JS thread, at teardown, when no call can be running on the helper.
+  void stopHelper() {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (!helperStarted_) return;
+      helperStarted_ = false;
+      helperStopping_ = true;
     }
+    helperWake_.notify_one();
+    pthread_join(helper_, nullptr);
   }
 
 private:
@@ -433,21 +492,42 @@ private:
     return "scalar function '" + name + "' cannot run: the JavaScript thread that registered it has shut down";
   }
 
-  static bool answer(ScalarCall & call, std::string error) {
+  static bool fail(ScalarCall & call, std::string error) {
     call.failed = true;
     call.error = std::move(error);
-    call.done = true;
     return false;
   }
 
-  void answerClosed(ScalarCall & call) {
-    answer(call, closedMessage(call.function->name));
+  static void finishLocked(ScalarCall & call) {
+    call.done = true;
     call.doneCv.notify_one();
   }
 
-  void setRunningInline(bool value) {
-    std::lock_guard<std::mutex> lock(mu_);
-    runningInline_ = value;
+  static void closeLocked(ScalarCall & call) {
+    fail(call, closedMessage(call.function->name));
+    finishLocked(call);
+  }
+
+  // The environment is gone, and with it the only thread allowed to delete
+  // the reference, so it is leaked.
+  static void forget(ScalarFunction * function) {
+    function->dispatch.SuppressDestruct();
+    delete function;
+  }
+
+  std::vector<ScalarFunction *> takeReleasedLocked() {
+    std::vector<ScalarFunction *> released;
+    released.swap(released_);
+    liveFunctions_ -= released.size();
+    return released;
+  }
+
+  // JS thread, without mu_.
+  static void deleteReleased(const std::vector<ScalarFunction *> & released) {
+    for (ScalarFunction * function : released) {
+      delete function;
+      ++g_scalar_released;
+    }
   }
 
   bool wakeLocked() {
@@ -455,18 +535,48 @@ private:
     return wakePending_;
   }
 
+  // The helper thread is kept between calls: a fresh thread for every call
+  // costs the engine's per-thread setup each time.
+  bool startHelperLocked() {
+    helperStarted_ = startEngineThread(helper_, runHelper, this);
+    return helperStarted_;
+  }
+
+  static void * runHelper(void * self) {
+    auto * host = static_cast<ScalarFunctionHost *>(self);
+    std::unique_lock<std::mutex> lock(host->mu_);
+    while (true) {
+      host->helperWake_.wait(lock, [host] { return host->helperCall_ || host->helperStopping_; });
+      if (!host->helperCall_) return nullptr;
+      EngineCall * call = host->helperCall_;
+      host->helperCall_ = nullptr;
+      lock.unlock();
+      call->body();
+      endEngineCall();
+      lock.lock();
+      host->helperBusy_ = false;
+      call->finished = true;
+      host->work_.notify_all();
+    }
+  }
+
+  static void * runTemporaryCall(void * argument) {
+    auto * call = static_cast<EngineCall *>(argument);
+    call->body();
+    endEngineCall();
+    std::lock_guard<std::mutex> lock(call->host->mu_);
+    call->finished = true;
+    call->host->work_.notify_all();
+    return nullptr;
+  }
+
   // JS thread, mu_ held: run what is queued until nothing is.
   void serveLocked(std::unique_lock<std::mutex> & lock) {
     while (alive_) {
       if (!released_.empty()) {
-        std::vector<ScalarFunction *> released;
-        released.swap(released_);
-        liveFunctions_ -= released.size();
+        const std::vector<ScalarFunction *> released = takeReleasedLocked();
         lock.unlock();
-        for (ScalarFunction * function : released) {
-          delete function;
-          ++g_scalar_released;
-        }
+        deleteReleased(released);
         lock.lock();
         continue;
       }
@@ -493,9 +603,8 @@ private:
       if (running == executing_.end()) continue;  // shutdown answered it meanwhile
       executing_.erase(running);
       if (result) commitScalarResult(std::move(result), *call);
-      else answer(*call, error.empty() ? "the function failed without a message" : std::move(error));
-      call->done = true;
-      call->doneCv.notify_one();
+      else fail(*call, error.empty() ? "the function failed without a message" : std::move(error));
+      finishLocked(*call);
     }
   }
 
@@ -512,6 +621,12 @@ private:
   bool runningInline_ = false;
   int servicing_ = 0;
   size_t liveFunctions_ = 0;
+  pthread_t helper_;
+  std::condition_variable helperWake_;  // the helper waits here for a call
+  EngineCall * helperCall_ = nullptr;
+  bool helperStarted_ = false;
+  bool helperBusy_ = false;
+  bool helperStopping_ = false;
 };
 
 static void runScalarHostTasks(Napi::Env env, Napi::Function, std::nullptr_t *, ScalarFunctionHost * host) {
@@ -707,8 +822,11 @@ static void shutdown_engine_once() {
 
 static void shutdown_on_process_exit() {
   // No JS thread runs scalar functions anymore. Fail the calls waiting for
-  // one, or the queries making them, and the closes below, never end.
+  // one, or the queries making them, and the closes below, never end. Then
+  // let a synchronous call still on a helper thread finish with its
+  // connection; Node has joined its own threads by now.
   shutdownAllScalarHosts();
+  waitForEngineCalls();
   hard_close_all();
   shutdown_engine_once();
 }
@@ -721,19 +839,40 @@ static bool g_atexit_registered = false;
 // its env cleanup hook counts it out. ExitTeardownWrapper reads it.
 static std::atomic<int> g_live_envs{0};
 
-static void close_for_env(napi_env owner) {
+// Close connections already taken out of the registry, without g_reg_mu.
+// Closing waits for what still runs on a connection, such as a stream's
+// query, which can wait for a scalar function on another thread; that thread
+// may need g_reg_mu meanwhile, to start any query. Until they are closed the
+// connections keep their path bound (Registry::closing).
+static void close_unregistered(const std::vector<chdb_connection *> &conns) {
+  for (chdb_connection *conn : conns) chdb_close_conn(conn);
   std::lock_guard<std::mutex> lk(g_reg_mu);
-  for (auto it = g_reg.conns.begin(); it != g_reg.conns.end();) {
-    chdb_connection * conn = *it;
-    auto found = g_conn_owner.find(conn);
-    if (found == g_conn_owner.end() || found->second != owner) { ++it; continue; }
-    erase_arrow_tables_for_conn(conn);
-    chdb_close_conn(conn);
-    g_conn_owner.erase(found);
-    if (g_reg.defaultConn == conn) g_reg.defaultConn = nullptr;
-    it = g_reg.conns.erase(it);
+  g_reg.closing -= conns.size();
+  if (g_reg.closing == 0) {
+    // Last connection out unbinds the EmbeddedServer so a different path may bind.
+    if (g_reg.conns.empty()) g_reg.boundKey.clear();
+    g_reg_closed.notify_all();
   }
-  if (g_reg.conns.empty()) g_reg.boundKey.clear();
+}
+
+static void close_for_env(napi_env owner) {
+  std::vector<chdb_connection *> closing;
+  {
+    std::lock_guard<std::mutex> lk(g_reg_mu);
+    for (auto it = g_reg.conns.begin(); it != g_reg.conns.end();) {
+      chdb_connection * conn = *it;
+      auto found = g_conn_owner.find(conn);
+      if (found == g_conn_owner.end() || found->second != owner) { ++it; continue; }
+      erase_arrow_tables_for_conn(conn);
+      g_conn_owner.erase(found);
+      if (g_reg.defaultConn == conn) g_reg.defaultConn = nullptr;
+      it = g_reg.conns.erase(it);
+      closing.push_back(conn);
+    }
+    g_reg.closing += closing.size();
+    if (g_reg.conns.empty() && g_reg.closing == 0) g_reg.boundKey.clear();
+  }
+  if (!closing.empty()) close_unregistered(closing);
 }
 
 static void ensure_atexit() {
@@ -760,6 +899,14 @@ static chdb_connection *get_default_conn_locked(char **error_message, napi_env o
       return nullptr;
     }
     return g_reg.defaultConn;
+  }
+  // A connection closing on another thread still holds its data directory. Do
+  // not wait for it here: callers reach this straight from a JS thread, which
+  // may be the one the close is waiting for.
+  if (g_reg.closing) {
+    if (error_message && !*error_message)
+      *error_message = strdup("chdb: a connection is still closing on another thread; retry once it has closed");
+    return nullptr;
   }
   // No default up. If a session holds a real data directory, "" cannot bind a
   // second one (one EmbeddedServer path per process) — reject, as v2 did.
@@ -796,13 +943,19 @@ static chdb_connection *get_default_conn(char **error_message, napi_env owner) {
 static chdb_connection *acquire_session_conn(const std::string &path,
                                             const std::vector<std::string> &extraArgs,
                                             char **error_message, napi_env owner) {
-  std::lock_guard<std::mutex> lk(g_reg_mu);
-  if (g_arrow_registration_owner && g_arrow_registration_owner != owner) {
-    if (error_message && !*error_message)
-      *error_message = strdup("Arrow sources belong to another Node isolate; close them first");
-    return nullptr;
-  }
-  if (!g_reg.conns.empty()) {
+  std::unique_lock<std::mutex> lk(g_reg_mu);
+  while (true) {
+    // A connection closing on another thread still holds its data directory:
+    // wait for it to go rather than bind around it. CreateConnectionWrapper
+    // reaches this through callChdb, so a thread that owns scalar functions
+    // keeps serving them meanwhile, should the close be waiting for one.
+    g_reg_closed.wait(lk, [] { return g_reg.closing == 0; });
+    if (g_arrow_registration_owner && g_arrow_registration_owner != owner) {
+      if (error_message && !*error_message)
+        *error_message = strdup("Arrow sources belong to another Node isolate; close them first");
+      return nullptr;
+    }
+    if (g_reg.conns.empty()) break;
     if (g_reg.boundKey.empty()) {
       // Only the in-memory default is up (boundKey ""). It is transient and must
       // yield so this session can bind a real data directory — but not while a
@@ -824,21 +977,29 @@ static chdb_connection *acquire_session_conn(const std::string &path,
                     .c_str());
           return nullptr;
         }
-        erase_arrow_tables_for_conn(g_reg.defaultConn);
-        chdb_close_conn(g_reg.defaultConn);
-        g_conn_owner.erase(g_reg.defaultConn);
-        g_reg.conns.erase(g_reg.defaultConn);
+        chdb_connection *evicted = g_reg.defaultConn;
+        erase_arrow_tables_for_conn(evicted);
+        g_conn_owner.erase(evicted);
+        g_reg.conns.erase(evicted);
         g_reg.defaultConn = nullptr;
+        ++g_reg.closing;
+        lk.unlock();
+        close_unregistered({evicted});
+        lk.lock();
+        // Another thread may have bound a path meanwhile: decide again.
+        continue;
       }
-      // conns is now empty; fall through to bind `path`.
-    } else if (g_reg.boundKey != path) {
+      break;
+    }
+    if (g_reg.boundKey != path) {
       if (error_message && !*error_message)
         *error_message = strdup((std::string("chdb: only one active data directory per "
                                  "process; close the current session (path='") + g_reg.boundKey +
                                  "') before opening '" + path + "'").c_str());
       return nullptr;
     }
-    // else boundKey == path: an independent connection to the same server.
+    // boundKey == path: an independent connection to the same server.
+    break;
   }
   chdb_connection *c = open_raw(path, extraArgs);
   if (!c) {
@@ -855,18 +1016,19 @@ static chdb_connection *acquire_session_conn(const std::string &path,
 
 static void release_session_conn(chdb_connection *conn) {
   if (!conn) return;
-  std::lock_guard<std::mutex> lk(g_reg_mu);
-  auto it = g_reg.conns.find(conn);
-  if (it == g_reg.conns.end()) return; // already released / unknown handle
-  // Drop any Arrow tables pinned on this connection before closing it, so the
-  // JS buffer references aren't orphaned in g_live_arrow_tables.
-  erase_arrow_tables_for_conn(conn);
-  chdb_close_conn(conn);
-  g_conn_owner.erase(conn);
-  g_reg.conns.erase(it);
-  if (conn == g_reg.defaultConn) g_reg.defaultConn = nullptr;
-  // Last connection out unbinds the EmbeddedServer so a different path may bind.
-  if (g_reg.conns.empty()) g_reg.boundKey.clear();
+  {
+    std::lock_guard<std::mutex> lk(g_reg_mu);
+    auto it = g_reg.conns.find(conn);
+    if (it == g_reg.conns.end()) return; // already released / unknown handle
+    // Drop any Arrow tables pinned on this connection before closing it, so the
+    // JS buffer references aren't orphaned in g_live_arrow_tables.
+    erase_arrow_tables_for_conn(conn);
+    g_conn_owner.erase(conn);
+    g_reg.conns.erase(it);
+    if (conn == g_reg.defaultConn) g_reg.defaultConn = nullptr;
+    ++g_reg.closing;
+  }
+  close_unregistered({conn});
 }
 
 
@@ -2017,15 +2179,20 @@ static void finishDirectArrowStream(DirectArrowStreamState * state) {
 static void closeDirectArrowStream(const std::shared_ptr<DirectArrowStreamState> & state) {
   if (!state || state->closed) return;
   if (state->fetching) { state->cancelRequested = true; return; }
-  std::lock_guard<std::mutex> lock(g_reg_mu);
-  if (state->closed) return;
-  state->closed = true;
-  if (inflight_locked(state->conn) > 0) {
-    state->cancelRequested = true;
-    g_deferred_arrow_streams.emplace_back(state->conn, state);
-  } else {
-    finishDirectArrowStream(state.get());
+  {
+    std::lock_guard<std::mutex> lock(g_reg_mu);
+    if (state->closed) return;
+    state->closed = true;
+    if (inflight_locked(state->conn) > 0) {
+      state->cancelRequested = true;
+      g_deferred_arrow_streams.emplace_back(state->conn, state);
+      return;
+    }
   }
+  // Closed now, so nothing else touches the handle. Cancelling waits for the
+  // stream's query, which may wait for a scalar function on a thread that
+  // needs g_reg_mu meanwhile, so it happens without the lock.
+  finishDirectArrowStream(state.get());
 }
 
 Napi::Value StartArrowStreamWrapper(const Napi::CallbackInfo & info) {
@@ -3136,10 +3303,15 @@ static napi_value argumentColumn(napi_env env, const AbiSchema & schema, const A
             "', which scalar functions cannot read";
     return nullptr;
   }
+  if (schema.dictionary) {
+    error = which + " arrived dictionary-encoded, which scalar functions cannot read";
+    return nullptr;
+  }
   const int64_t offset = parentOffset + array.offset;
   const int64_t buffers = layout.kind == ArrowValueLayout::Variable ? 3 : 2;
+  // A buffer may be absent where it would hold no bytes.
   if (array.offset < 0 || array.length < parentOffset + rows || array.n_buffers < buffers || !array.buffers ||
-      (rows > 0 && !array.buffers[1]) || (layout.kind == ArrowValueLayout::Variable && !array.buffers[2])) {
+      (rows > 0 && !array.buffers[1])) {
     error = which + " has an Arrow layout scalar functions cannot read";
     return nullptr;
   }
@@ -3151,14 +3323,14 @@ static napi_value argumentColumn(napi_env env, const AbiSchema & schema, const A
       values = copyBits(env, array.buffers[1], offset, rows);
       break;
     case ArrowValueLayout::Fixed:
-      values = copyBytes(env, static_cast<const uint8_t *>(array.buffers[1]) + offset * layout.width,
+      values = copyBytes(env, rows > 0 ? static_cast<const uint8_t *>(array.buffers[1]) + offset * layout.width : nullptr,
                          static_cast<size_t>(rows) * layout.width);
       break;
     case ArrowValueLayout::Variable: {
-      const auto * offsets = static_cast<const int32_t *>(array.buffers[1]) + offset;
+      const auto * offsets = rows > 0 ? static_cast<const int32_t *>(array.buffers[1]) + offset : nullptr;
       const int32_t first = rows > 0 ? offsets[0] : 0;
       const int32_t last = rows > 0 ? offsets[rows] : 0;
-      if (first < 0 || last < first) {
+      if (first < 0 || last < first || (last > first && !array.buffers[2])) {
         error = which + " has invalid Arrow offsets";
         return nullptr;
       }
@@ -3170,7 +3342,8 @@ static napi_value argumentColumn(napi_env env, const AbiSchema & schema, const A
           std::memcpy(rebased + row * sizeof(int32_t), &value, sizeof(value));
         }
       }
-      data = copyBytes(env, static_cast<const uint8_t *>(array.buffers[2]) + first, static_cast<size_t>(last - first));
+      data = copyBytes(env, last > first ? static_cast<const uint8_t *>(array.buffers[2]) + first : nullptr,
+                       static_cast<size_t>(last - first));
       break;
     }
   }
@@ -3464,6 +3637,7 @@ static std::shared_ptr<ScalarFunctionHost> scalarHostForRegistration(Napi::Env e
   // run newest first, and this one releases that function.
   env.AddCleanupHook([host] {
     host->shutdown(true);
+    host->stopHelper();
     // Nothing can run these functions anymore, so drop them and free their
     // names. chDB destroys each once no query uses it.
     const ScalarFunctionAbi & abi = scalarFunctionAbi();
@@ -3905,7 +4079,9 @@ Napi::Value ExitTeardownWrapper(const Napi::CallbackInfo &info) {
   // below can wait for a query that calls one.
   if (auto host = t_scalar_host.lock()) host->shutdown(true);
   bool started;
-  bool busy = g_live_envs.load() > 1;
+  // A synchronous call can still be running on a helper thread when a
+  // function's JS called process.exit() from inside it.
+  bool busy = g_live_envs.load() > 1 || engineCallsRunning();
   {
     std::lock_guard<std::mutex> lk(g_reg_mu);
     started = g_atexit_registered;
@@ -3924,7 +4100,7 @@ Napi::Value ExitTeardownWrapper(const Napi::CallbackInfo &info) {
       if (c == g_reg.defaultConn) g_reg.defaultConn = nullptr;
       it = g_reg.conns.erase(it);
     }
-    if (g_reg.conns.empty()) g_reg.boundKey.clear();
+    if (g_reg.conns.empty() && !g_reg.closing) g_reg.boundKey.clear();
   }
   if (started) {
     if (busy)
