@@ -260,6 +260,66 @@ export interface DirectArrowOptions {
 }
 
 /**
+ * A scalar function written in JavaScript, callable from SQL by `name`.
+ *
+ * Arguments map to JS values by their ClickHouse types: `Bool` to boolean;
+ * `Int8`–`Int32`, `UInt8`–`UInt32`, `Float32` and `Float64` to number;
+ * `Int64` and `UInt64` to bigint; `String` and `FixedString(N)` to string (a
+ * Uint8Array with `binaryStrings`); `Date`, `Date32`, `DateTime` and
+ * `DateTime64` to Date; NULL to null. A result goes back the same way:
+ * `Int64`/`UInt64` also take an integer number and `String` a Uint8Array, and
+ * null is allowed only for a `Nullable` return type. Other types are refused at
+ * registration.
+ */
+export interface ScalarFunctionDefinition {
+  /** Name to call it by. It must not be taken by a built-in or any other function. */
+  name: string;
+  /**
+   * ClickHouse types of the arguments, e.g. `['Int64', 'String']`. An argument
+   * of another type is accepted when it converts without loss (an `Int32` for
+   * an `Int64`) and arrives converted. `Nullable(...)` and `LowCardinality(...)`
+   * mean the same as the type inside them.
+   */
+  parameterTypes: readonly string[];
+  /** ClickHouse type of the result, e.g. `'Nullable(String)'`. */
+  returnType: string;
+  /** Computes one row. Exactly one of rowFunction and batchFunction is given. */
+  rowFunction?: (...args: any[]) => unknown;
+  /** Computes a block of rows: `columns[i][r]` is argument i of row r; returns rowCount values. */
+  batchFunction?: (columns: unknown[][], rowCount: number) => unknown[];
+  /** May return different results for the same arguments, like rand(): never folded into one call. */
+  volatile?: boolean;
+  /** Receive rows with NULL arguments too. By default such a row yields NULL without a call. */
+  specialHandling?: boolean;
+  /** Pass `String` and `FixedString` arguments as Uint8Array, for bytes that are not valid UTF-8. */
+  binaryStrings?: boolean;
+}
+
+/**
+ * Registers a scalar function written in JavaScript. The registry is
+ * process-wide: every connection and Session can call it, including later
+ * ones, until {@link dropScalarFunction}. It runs on the thread that
+ * registered it, once per block of rows, while queries wait for it.
+ *
+ * Registration goes through a connection that is already open, or else opens
+ * the standalone default connection, as {@link query} would. In a Worker,
+ * prefer {@link Session.registerScalarFunction}.
+ *
+ * Throws a `TypeError` for a malformed definition or a type without a JS
+ * mapping, a `ChdbQueryError` when chDB refuses it (a taken name, an invalid
+ * type), and `CHDB_ABI` when the loaded libchdb predates chdb-core
+ * v26.11.2-rc.3.
+ */
+export function registerScalarFunction(definition: ScalarFunctionDefinition): void;
+
+/**
+ * Drops a scalar function registered from any thread or Session. A query that
+ * is already using it finishes with it. Throws a `ChdbQueryError` for a name
+ * that is not registered.
+ */
+export function dropScalarFunction(name: string): void;
+
+/**
  * Options for constructing a {@link Session}.
  */
 export interface SessionOptions {
@@ -405,6 +465,19 @@ export class Session {
    * synchronously on a bad param value.
    */
   queryStreamBind(query: string, params: object, opts?: StreamOptions): ChdbQueryStream;
+
+  /**
+   * Same as the standalone {@link registerScalarFunction}, through this
+   * session's connection. The function is process-wide and outlives the
+   * session.
+   */
+  registerScalarFunction(definition: ScalarFunctionDefinition): void;
+
+  /**
+   * Same as the standalone {@link dropScalarFunction}: drops the function
+   * whichever connection registered it, and works on a closed session too.
+   */
+  dropScalarFunction(name: string): void;
 
   /**
    * Closes the session: releases the native connection and, for a temporary

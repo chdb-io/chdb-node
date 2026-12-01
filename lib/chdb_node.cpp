@@ -1,16 +1,23 @@
 #include "chdb.h"
 #include "chdb_node.h"
+#include <dlfcn.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <algorithm>
 #include <iostream>
 #include <memory>
 #include <atomic>
+#include <exception>
+#include <functional>
 #include <mutex>
 #include <condition_variable>
 #include <deque>
 #include <optional>
 #include <set>
+#include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -170,6 +177,392 @@ static chdb_connection *open_raw(const std::string &path,
 }
 
 //===--------------------------------------------------------------------===//
+// Scalar functions and calls that block the JS thread.
+//
+// A scalar function registered from JS (see "Scalar user-defined functions"
+// below) can run only on the JS thread of the environment that registered it:
+// the main thread, or the worker_threads Worker. chDB calls it on engine
+// threads, several at once, and waits for each call. So each call is queued
+// as a task on that environment's ScalarFunctionHost and the engine thread
+// waits until the JS thread has run it. Each task is one block of rows; the
+// rows are looped over in JS. The JS thread empties the queue in two places:
+//
+//   - On its event loop, woken by a thread-safe function. Every async entry
+//     point leaves the loop free while chDB works on a libuv thread:
+//     queryAsync and queryBindAsync, inserts, stream and Arrow fetches, Arrow
+//     results, durable backup and restore.
+//   - Inside a synchronous call that can wait for engine threads: query(),
+//     queryBind(), Session.query() and queryBind(), starting or cancelling a
+//     stream, opening or closing a connection. The JS thread cannot get back to
+//     its loop from there, so callChdb runs the call on a helper thread and the
+//     JS thread runs queued tasks until it returns. A synchronous query can
+//     then use the thread's own functions, and so can whatever it waits for,
+//     e.g. an async query holding the same connection.
+//
+// An environment that owns no function chDB can still call skips the helper,
+// because nothing can be waiting for its thread. A function's JS code can
+// reach no entry point that calls into chDB (outsideScalarFunction); it would
+// wait for the query that is waiting for it. A task whose environment can no
+// longer run it fails instead of waiting: when a Worker exits, at process
+// exit, or when the thread-safe function cannot be called.
+//===--------------------------------------------------------------------===//
+class ScalarFunctionHost;
+
+// A registered function: the user_data chDB holds from a successful
+// registration until it destroys the function.
+struct ScalarFunction {
+  std::string name;
+  std::shared_ptr<ScalarFunctionHost> host;
+  Napi::FunctionReference dispatch;  // created and deleted on the host's JS thread
+};
+
+// One block chDB handed to a function. It lives on the waiting engine thread's
+// stack, and the JS thread reaches it only under the host's mutex for as long
+// as that thread waits.
+struct ScalarCall {
+  ScalarCall(ScalarFunction * function_, chdb_arrow_schema argumentSchema_, chdb_arrow_array arguments_,
+             chdb_arrow_schema resultSchema_, chdb_arrow_array result_)
+      : function(function_), argumentSchema(argumentSchema_), arguments(arguments_),
+        resultSchema(resultSchema_), result(result_) {}
+
+  ScalarFunction * function;
+  chdb_arrow_schema argumentSchema;
+  chdb_arrow_array arguments;
+  chdb_arrow_schema resultSchema;
+  chdb_arrow_array result;
+  bool done = false;
+  bool failed = false;
+  std::string error;
+  std::condition_variable doneCv;
+};
+
+// Defined with the Arrow conversions below: run one call's JS on the JS thread,
+// and hand what it returned to chDB.
+struct ScalarResult;
+static std::unique_ptr<ScalarResult> runScalarCall(napi_env env, ScalarFunction & function,
+                                                   chdb_arrow_schema schema, chdb_arrow_array arguments,
+                                                   std::string & error);
+static void commitScalarResult(std::unique_ptr<ScalarResult> result, ScalarCall & call);
+static void runScalarHostTasks(Napi::Env env, Napi::Function, std::nullptr_t *, ScalarFunctionHost * host);
+using ScalarHostWake = Napi::TypedThreadSafeFunction<std::nullptr_t, ScalarFunctionHost, runScalarHostTasks>;
+
+// Functions chDB has not destroyed, and JS references released on their thread.
+static std::atomic<int64_t> g_scalar_live{0};
+static std::atomic<int64_t> g_scalar_released{0};
+// Above zero while this thread runs a function's JS.
+static thread_local int t_scalar_depth = 0;
+
+struct ScalarFunctionScope {
+  ScalarFunctionScope() { ++t_scalar_depth; }
+  ~ScalarFunctionScope() { --t_scalar_depth; }
+  ScalarFunctionScope(const ScalarFunctionScope &) = delete;
+  ScalarFunctionScope & operator=(const ScalarFunctionScope &) = delete;
+};
+
+// The query runs here instead of on the JS thread. libuv gives its pool
+// threads 8 MiB of stack, and a query should not get less on this path.
+static void * runEngineCallThread(void * task) {
+  (*static_cast<std::function<void()> *>(task))();
+  return nullptr;
+}
+
+static bool startEngineCallThread(pthread_t & thread, std::function<void()> & task) {
+  pthread_attr_t attr;
+  if (pthread_attr_init(&attr) != 0) return false;
+  pthread_attr_setstacksize(&attr, 8u << 20);
+  const bool started = pthread_create(&thread, &attr, runEngineCallThread, &task) == 0;
+  pthread_attr_destroy(&attr);
+  return started;
+}
+
+class ScalarFunctionHost {
+public:
+  explicit ScalarFunctionHost(Napi::Env env)
+      : env_(env), jsThread_(std::this_thread::get_id()),
+        // A call comes from a query, and the query keeps its own loop alive.
+        wake_(ScalarHostWake::New(env, "chdb scalar function", 0, 1)) {
+    wake_.Unref(env);
+  }
+
+  // Whether the JS thread has to keep serving tasks while it waits for chDB.
+  bool ownsFunctions() {
+    std::lock_guard<std::mutex> lock(mu_);
+    return alive_ && liveFunctions_ > 0;
+  }
+
+  bool alive() {
+    std::lock_guard<std::mutex> lock(mu_);
+    return alive_;
+  }
+
+  void registered() {
+    std::lock_guard<std::mutex> lock(mu_);
+    ++liveFunctions_;
+  }
+
+  // Engine thread: queue the call and wait until the JS thread has run it.
+  bool call(ScalarCall & call) {
+    std::unique_lock<std::mutex> lock(mu_);
+    if (!alive_) return answer(call, closedMessage(call.function->name));
+    if (std::this_thread::get_id() == jsThread_ || runningInline_) {
+      return answer(call, "scalar function '" + call.function->name + "' was called while its JavaScript "
+                          "thread was blocked in chDB, and waiting for it would never end");
+    }
+    calls_.push_back(&call);
+    work_.notify_all();
+    if (!wakeLocked() && servicing_ == 0) {
+      calls_.pop_back();
+      return answer(call, "scalar function '" + call.function->name + "' cannot reach the JavaScript thread "
+                          "that registered it");
+    }
+    call.doneCv.wait(lock, [&call] { return call.done; });
+    return !call.failed;
+  }
+
+  // Any thread, once per function: chDB is done with it. Its JS reference can
+  // only be deleted on its own thread.
+  static void release(ScalarFunction * function) {
+    const std::shared_ptr<ScalarFunctionHost> host = function->host;
+    {
+      std::lock_guard<std::mutex> lock(host->mu_);
+      if (host->alive_) {
+        host->released_.push_back(function);
+        host->work_.notify_all();
+        host->wakeLocked();
+        return;
+      }
+    }
+    // The environment is gone, and with it the only thread allowed to delete
+    // the reference.
+    function->dispatch.SuppressDestruct();
+    delete function;
+  }
+
+  // JS thread: delete the references of functions chDB destroyed meanwhile.
+  void releaseDestroyed() {
+    std::vector<ScalarFunction *> released;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (!alive_) return;
+      released.swap(released_);
+      liveFunctions_ -= released.size();
+    }
+    for (ScalarFunction * function : released) {
+      delete function;
+      ++g_scalar_released;
+    }
+  }
+
+  // JS thread, from its event loop.
+  void runFromLoop() {
+    std::unique_lock<std::mutex> lock(mu_);
+    wakePending_ = false;
+    serveLocked(lock);
+  }
+
+  // JS thread: run body on a helper thread, serving tasks until it returns.
+  template <typename F>
+  auto runServing(F && body) -> decltype(body()) {
+    using Result = decltype(body());
+    std::optional<std::conditional_t<std::is_void_v<Result>, bool, Result>> result;
+    std::exception_ptr failure;
+    bool finished = false;
+    std::function<void()> task = [&] {
+      try {
+        if constexpr (std::is_void_v<Result>) {
+          body();
+          result.emplace(true);
+        } else {
+          result.emplace(body());
+        }
+      } catch (...) {
+        failure = std::current_exception();
+      }
+      std::lock_guard<std::mutex> lock(mu_);
+      finished = true;
+      work_.notify_all();
+    };
+    pthread_t thread;
+    if (startEngineCallThread(thread, task)) {
+      std::unique_lock<std::mutex> lock(mu_);
+      ++servicing_;
+      while (true) {
+        serveLocked(lock);
+        if (finished) break;
+        work_.wait(lock, [&] { return finished || !alive_ || !calls_.empty() || !released_.empty(); });
+      }
+      --servicing_;
+      lock.unlock();
+      pthread_join(thread, nullptr);
+    } else {
+      // No thread to run it on, so it blocks this one: fail the calls that
+      // arrive meanwhile instead of letting them wait for it.
+      setRunningInline(true);
+      task();
+      setRunningInline(false);
+    }
+    if (failure) std::rethrow_exception(failure);
+    if constexpr (!std::is_void_v<Result>) return std::move(*result);
+  }
+
+  // Fail what waits and refuse what comes. releaseWake is false at process
+  // exit, where the environment may already be gone.
+  void shutdown(bool releaseWake) {
+    std::vector<ScalarFunction *> released;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (!alive_) return;
+      alive_ = false;
+      for (ScalarCall * call : calls_) answerClosed(*call);
+      // A call whose JS is still running ran into the shutdown from inside,
+      // e.g. by calling process.exit(); it will not return to answer.
+      for (ScalarCall * call : executing_) answerClosed(*call);
+      calls_.clear();
+      executing_.clear();
+      released.swap(released_);
+      if (releaseWake) wake_.Release();
+    }
+    for (ScalarFunction * function : released) {
+      function->dispatch.SuppressDestruct();
+      delete function;
+    }
+  }
+
+private:
+  static std::string closedMessage(const std::string & name) {
+    return "scalar function '" + name + "' cannot run: the JavaScript thread that registered it has shut down";
+  }
+
+  static bool answer(ScalarCall & call, std::string error) {
+    call.failed = true;
+    call.error = std::move(error);
+    call.done = true;
+    return false;
+  }
+
+  void answerClosed(ScalarCall & call) {
+    answer(call, closedMessage(call.function->name));
+    call.doneCv.notify_one();
+  }
+
+  void setRunningInline(bool value) {
+    std::lock_guard<std::mutex> lock(mu_);
+    runningInline_ = value;
+  }
+
+  bool wakeLocked() {
+    if (!wakePending_) wakePending_ = wake_.NonBlockingCall(this) == napi_ok;
+    return wakePending_;
+  }
+
+  // JS thread, mu_ held: run what is queued until nothing is.
+  void serveLocked(std::unique_lock<std::mutex> & lock) {
+    while (alive_) {
+      if (!released_.empty()) {
+        std::vector<ScalarFunction *> released;
+        released.swap(released_);
+        liveFunctions_ -= released.size();
+        lock.unlock();
+        for (ScalarFunction * function : released) {
+          delete function;
+          ++g_scalar_released;
+        }
+        lock.lock();
+        continue;
+      }
+      if (calls_.empty()) return;
+      ScalarCall * call = calls_.front();
+      calls_.pop_front();
+      executing_.push_back(call);
+      ScalarFunction & function = *call->function;
+      const chdb_arrow_schema schema = call->argumentSchema;
+      const chdb_arrow_array arguments = call->arguments;
+      lock.unlock();
+      std::string error;
+      std::unique_ptr<ScalarResult> result;
+      // This runs inside a JS callback, where a C++ exception would end the process.
+      try {
+        result = runScalarCall(env_, function, schema, arguments, error);
+      } catch (const std::exception & e) {
+        error = e.what();
+      } catch (...) {
+        error = "unknown C++ exception";
+      }
+      lock.lock();
+      auto running = std::find(executing_.begin(), executing_.end(), call);
+      if (running == executing_.end()) continue;  // shutdown answered it meanwhile
+      executing_.erase(running);
+      if (result) commitScalarResult(std::move(result), *call);
+      else answer(*call, error.empty() ? "the function failed without a message" : std::move(error));
+      call->done = true;
+      call->doneCv.notify_one();
+    }
+  }
+
+  const napi_env env_;
+  const std::thread::id jsThread_;
+  std::mutex mu_;
+  std::condition_variable work_;  // the JS thread waits here inside runServing
+  std::deque<ScalarCall *> calls_;
+  std::vector<ScalarCall *> executing_;
+  std::vector<ScalarFunction *> released_;
+  ScalarHostWake wake_;
+  bool alive_ = true;
+  bool wakePending_ = false;
+  bool runningInline_ = false;
+  int servicing_ = 0;
+  size_t liveFunctions_ = 0;
+};
+
+static void runScalarHostTasks(Napi::Env env, Napi::Function, std::nullptr_t *, ScalarFunctionHost * host) {
+  // A null env means the thread-safe function is emptying its queue at
+  // teardown; shutdown has already answered the calls.
+  if (env != nullptr) host->runFromLoop();
+}
+
+// The host of this thread's environment, once it has registered a function.
+static thread_local std::weak_ptr<ScalarFunctionHost> t_scalar_host;
+
+// Every host, for the process-exit path. Allocated once and never freed:
+// it is read from an atexit handler.
+static std::mutex & scalarHostsMutex() {
+  static auto * mu = new std::mutex;
+  return *mu;
+}
+static std::vector<std::weak_ptr<ScalarFunctionHost>> & scalarHosts() {
+  static auto * hosts = new std::vector<std::weak_ptr<ScalarFunctionHost>>;
+  return *hosts;
+}
+
+static void shutdownAllScalarHosts() {
+  std::lock_guard<std::mutex> lock(scalarHostsMutex());
+  for (const auto & weak : scalarHosts())
+    if (auto host = weak.lock()) host->shutdown(false);
+}
+
+// Run a call into chDB that may wait for engine threads from the JS thread,
+// so that it cannot deadlock on this environment's own functions.
+template <typename F>
+static auto callChdb(F && body) -> decltype(body()) {
+  const std::shared_ptr<ScalarFunctionHost> host = t_scalar_host.lock();
+  if (!host || !host->ownsFunctions()) return body();
+  return host->runServing(std::forward<F>(body));
+}
+
+// Every export that reaches chDB is wrapped in this: a function's JS code
+// calling one would wait on the query that is waiting for it.
+template <auto Wrapper>
+static Napi::Value outsideScalarFunction(const Napi::CallbackInfo & info) {
+  if (t_scalar_depth > 0) {
+    Napi::Error::New(info.Env(), "chDB cannot be called from inside a scalar function: the query that called "
+                                 "the function waits for it to return")
+        .ThrowAsJavaScriptException();
+    return info.Env().Undefined();
+  }
+  return Wrapper(info);
+}
+
+//===--------------------------------------------------------------------===//
 // In-flight accounting, so a connection is never closed under a running call.
 //
 // Closing one while a libuv thread is still inside libchdb on it is not
@@ -219,18 +612,25 @@ static void retain_conn(chdb_connection conn) {
 
 static void release_conn(chdb_connection conn) {
   if (!conn) return;
-  std::lock_guard<std::mutex> lk(g_reg_mu);
-  auto it = g_inflight.find(conn);
-  if (it == g_inflight.end()) return;
-  if (--it->second > 0) return;
-  g_inflight.erase(it);
-  // No worker can still hold this connection. Finish any cancellation that
-  // would have blocked its JS producer if performed on the event loop.
-  for (auto pending = g_deferred_arrow_streams.begin(); pending != g_deferred_arrow_streams.end();) {
-    if (pending->first != conn) { ++pending; continue; }
-    finishDirectArrowStream(pending->second.get());
-    pending = g_deferred_arrow_streams.erase(pending);
+  std::vector<std::shared_ptr<DirectArrowStreamState>> deferred;
+  {
+    std::lock_guard<std::mutex> lk(g_reg_mu);
+    auto it = g_inflight.find(conn);
+    if (it == g_inflight.end()) return;
+    if (--it->second > 0) return;
+    g_inflight.erase(it);
+    for (auto pending = g_deferred_arrow_streams.begin(); pending != g_deferred_arrow_streams.end();) {
+      if (pending->first != conn) { ++pending; continue; }
+      deferred.push_back(std::move(pending->second));
+      pending = g_deferred_arrow_streams.erase(pending);
+    }
   }
+  // No worker can still hold this connection. Finish any cancellation that
+  // would have blocked its JS producer if performed on the event loop. Each of
+  // these streams is already closed, so nothing else touches its handle, and a
+  // cancellation waits for the stream's query, which may wait for a function.
+  if (!deferred.empty())
+    callChdb([&] { for (const auto & state : deferred) finishDirectArrowStream(state.get()); });
 }
 
 // Caller must already hold g_reg_mu: the count is read as part of an eviction
@@ -306,6 +706,9 @@ static void shutdown_engine_once() {
 }
 
 static void shutdown_on_process_exit() {
+  // No JS thread runs scalar functions anymore. Fail the calls waiting for
+  // one, or the queries making them, and the closes below, never end.
+  shutdownAllScalarHosts();
   hard_close_all();
   shutdown_engine_once();
 }
@@ -341,9 +744,9 @@ static void ensure_atexit() {
 }
 
 // Default connection for standalone query()/queryBind() (lazy, in-memory). A
-// single shared default per process; reused across standalone calls.
-static chdb_connection *get_default_conn(char **error_message, napi_env owner) {
-  std::lock_guard<std::mutex> lk(g_reg_mu);
+// single shared default per process; reused across standalone calls. The
+// caller holds g_reg_mu.
+static chdb_connection *get_default_conn_locked(char **error_message, napi_env owner) {
   if (g_arrow_registration_owner && g_arrow_registration_owner != owner) {
     if (error_message && !*error_message)
       *error_message = strdup("Arrow sources belong to another Node isolate; close them first");
@@ -381,6 +784,11 @@ static chdb_connection *get_default_conn(char **error_message, napi_env owner) {
   // for what it still runs after).
   ensure_atexit();
   return c;
+}
+
+static chdb_connection *get_default_conn(char **error_message, napi_env owner) {
+  std::lock_guard<std::mutex> lk(g_reg_mu);
+  return get_default_conn_locked(error_message, owner);
 }
 
 // Session connection: same bound path opens ANOTHER independent connection; a
@@ -602,7 +1010,7 @@ Napi::String QueryWrapper(const Napi::CallbackInfo &info) {
 
   char *error_message = nullptr;
 
-  char *result = Query(query.c_str(), format.c_str(), &error_message, env);
+  char *result = callChdb([&] { return Query(query.c_str(), format.c_str(), &error_message, env); });
 
   if (result == NULL) {
     if (error_message != NULL) {
@@ -652,8 +1060,10 @@ Napi::String QueryWithParamsWrapper(const Napi::CallbackInfo &info) {
   }
 
   char *err = nullptr;
-  chdb_connection *conn_ptr = get_default_conn(&err, env);
-  char *out = conn_ptr ? exec_query_params(*conn_ptr, sql, format, names, values, &err) : nullptr;
+  char *out = callChdb([&]() -> char * {
+    chdb_connection *conn_ptr = get_default_conn(&err, env);
+    return conn_ptr ? exec_query_params(*conn_ptr, sql, format, names, values, &err) : nullptr;
+  });
   if (!out) {
     if (err) { Napi::Error::New(env, err).ThrowAsJavaScriptException(); free(err); }
     return Napi::String::New(env, "");
@@ -683,7 +1093,8 @@ Napi::String QueryWithParamsConnectionWrapper(const Napi::CallbackInfo &info) {
 
   chdb_connection *inner = static_cast<chdb_connection *>(conn);
   char *err = nullptr;
-  char *out = inner ? exec_query_params(*inner, sql, format, names, values, &err) : nullptr;
+  char *out = inner ? callChdb([&] { return exec_query_params(*inner, sql, format, names, values, &err); })
+                    : nullptr;
   if (!out) {
     if (err) { Napi::Error::New(env, err).ThrowAsJavaScriptException(); free(err); }
     return Napi::String::New(env, "");
@@ -1030,12 +1441,14 @@ Napi::Value StreamQueryWrapper(const Napi::CallbackInfo &info) {
       cvalues[i] = values[i].data();
       vlens[i] = values[i].size();
     }
-    handle = chdb_stream_query_with_params_n(
-        conn, sql.data(), sql.size(), format.data(), format.size(),
-        n ? cnames.data() : nullptr, nullptr /* name lens => strlen */,
-        n ? cvalues.data() : nullptr, n ? vlens.data() : nullptr, n);
+    handle = callChdb([&] {
+      return chdb_stream_query_with_params_n(
+          conn, sql.data(), sql.size(), format.data(), format.size(),
+          n ? cnames.data() : nullptr, nullptr /* name lens => strlen */,
+          n ? cvalues.data() : nullptr, n ? vlens.data() : nullptr, n);
+    });
   } else {
-    handle = chdb_stream_query_n(conn, sql.data(), sql.size(), format.data(), format.size());
+    handle = callChdb([&] { return chdb_stream_query_n(conn, sql.data(), sql.size(), format.data(), format.size()); });
   }
   if (!handle) {
     Napi::Error::New(env, "chdb stream query returned a null handle").ThrowAsJavaScriptException();
@@ -1050,7 +1463,7 @@ Napi::Value StreamQueryWrapper(const Napi::CallbackInfo &info) {
   }
   auto *st = new StreamState{conn, handle, false};
   return Napi::External<StreamState>::New(env, st, [](Napi::Env, StreamState *p) {
-    stream_close(p);
+    callChdb([&] { stream_close(p); });
     delete p;
   });
 }
@@ -1122,11 +1535,14 @@ Napi::Value StreamFetchWrapper(const Napi::CallbackInfo &info) {
   return worker->GetPromise();
 }
 
-// Args: (streamHandle) -> undefined
+// Args: (streamHandle) -> undefined. Cancelling waits for the stream's query,
+// which may be waiting for a scalar function.
 Napi::Value StreamCancelWrapper(const Napi::CallbackInfo &info) {
   Napi::Env env = info.Env();
-  if (info.Length() >= 1 && info[0].IsExternal())
-    stream_close(info[0].As<Napi::External<StreamState>>().Data());
+  if (info.Length() >= 1 && info[0].IsExternal()) {
+    StreamState *st = info[0].As<Napi::External<StreamState>>().Data();
+    callChdb([&] { stream_close(st); });
+  }
   return env.Undefined();
 }
 
@@ -1193,7 +1609,9 @@ Napi::Value CreateConnectionWrapper(const Napi::CallbackInfo & info) {
     }
 
     char *error_message = nullptr;
-    ChdbConnection conn = CreateConnectionWithArgs(path.c_str(), settings, &error_message, env);
+    // Binding a data directory can close the default connection, which waits
+    // for whatever still runs on it.
+    ChdbConnection conn = callChdb([&] { return CreateConnectionWithArgs(path.c_str(), settings, &error_message, env); });
 
     if (!conn) {
         std::string msg = error_message ? error_message : "Failed to create connection";
@@ -1214,7 +1632,8 @@ Napi::Value CloseConnectionWrapper(const Napi::CallbackInfo & info) {
     }
 
     ChdbConnection conn = info[0].As<Napi::External<void>>().Data();
-    CloseConnection(conn);
+    // Closing cancels a stream still open on the connection, and waits for it.
+    callChdb([&] { CloseConnection(conn); });
 
     return env.Undefined();
 }
@@ -1233,7 +1652,7 @@ Napi::String QueryWithConnectionWrapper(const Napi::CallbackInfo & info) {
     std::string format = info[2].As<Napi::String>().Utf8Value();
 
     char * error_message = nullptr;
-    char * result = QueryWithConnection(conn, query.c_str(), format.c_str(), &error_message);
+    char * result = callChdb([&] { return QueryWithConnection(conn, query.c_str(), format.c_str(), &error_message); });
 
     if (error_message) {
         std::string error_msg = std::string("Query failed: ") + error_message;
@@ -1649,11 +2068,13 @@ Napi::Value StartArrowStreamWrapper(const Napi::CallbackInfo & info) {
       cValues[i] = values[i].data();
       valueLengths[i] = values[i].size();
     }
-    handle = chdb_stream_query_arrow_with_params_n(*conn, sql.data(), sql.size(), &options,
-        count ? cNames.data() : nullptr, nullptr,
-        count ? cValues.data() : nullptr, count ? valueLengths.data() : nullptr, count);
+    handle = callChdb([&] {
+      return chdb_stream_query_arrow_with_params_n(*conn, sql.data(), sql.size(), &options,
+          count ? cNames.data() : nullptr, nullptr,
+          count ? cValues.data() : nullptr, count ? valueLengths.data() : nullptr, count);
+    });
   } else {
-    handle = chdb_stream_query_arrow_n(*conn, sql.data(), sql.size(), &options);
+    handle = callChdb([&] { return chdb_stream_query_arrow_n(*conn, sql.data(), sql.size(), &options); });
   }
   if (!handle) {
     Napi::Error::New(env, "chdb_stream_query_arrow_n returned a null handle").ThrowAsJavaScriptException();
@@ -1669,7 +2090,7 @@ Napi::Value StartArrowStreamWrapper(const Napi::CallbackInfo & info) {
       std::make_shared<DirectArrowStreamState>(DirectArrowStreamState{*conn, handle}));
   return Napi::External<std::shared_ptr<DirectArrowStreamState>>::New(env, state,
       [](Napi::Env, std::shared_ptr<DirectArrowStreamState> * s) {
-    closeDirectArrowStream(*s);
+    callChdb([&] { closeDirectArrowStream(*s); });
     delete s;
   });
 }
@@ -1704,12 +2125,12 @@ public:
     Napi::Object out = directArrowResultToJs(Env(), fields_, batches_);
     out.Set("done", Napi::Boolean::New(Env(), done_));
     state_->fetching = false;
-    if (done_ || state_->cancelRequested) closeDirectArrowStream(state_);
+    if (done_ || state_->cancelRequested) callChdb([&] { closeDirectArrowStream(state_); });
     deferred_.Resolve(out);
   }
   void OnError(const Napi::Error & e) override {
     state_->fetching = false;
-    closeDirectArrowStream(state_);
+    callChdb([&] { closeDirectArrowStream(state_); });
     deferred_.Reject(e.Value());
   }
 
@@ -1736,8 +2157,10 @@ Napi::Value FetchArrowStreamWrapper(const Napi::CallbackInfo & info) {
 }
 
 Napi::Value CancelArrowStreamWrapper(const Napi::CallbackInfo & info) {
-  if (info.Length() >= 1 && info[0].IsExternal())
-    closeDirectArrowStream(*info[0].As<Napi::External<std::shared_ptr<DirectArrowStreamState>>>().Data());
+  if (info.Length() >= 1 && info[0].IsExternal()) {
+    const auto state = *info[0].As<Napi::External<std::shared_ptr<DirectArrowStreamState>>>().Data();
+    callChdb([&] { closeDirectArrowStream(state); });
+  }
   return info.Env().Undefined();
 }
 
@@ -2563,6 +2986,667 @@ Napi::Value ArrowUnregisterWrapper(const Napi::CallbackInfo & info) {
 }
 
 //===--------------------------------------------------------------------===//
+// Scalar user-defined functions: chdb_create_scalar_function and
+// chdb_drop_scalar_function, from chdb-core v26.11.2-rc.3.
+//
+// src/scalar-function.ts validates a definition and builds `dispatch`, a JS
+// function that takes one block's argument buffers and returns the result's
+// buffers, or an error message. This section moves Arrow C Data in and out of
+// it; "Scalar functions and calls that block the JS thread" above is how a
+// block gets to the JS thread at all.
+//
+// Arguments are copied into JS ArrayBuffers before dispatch runs, so nothing JS
+// keeps points into memory chDB frees once the callback returns. The result is
+// copied out of JS memory into a ScalarResult that the result array owns and
+// its release callback frees, on whichever thread chDB releases it. Only the
+// layouts the supported types use are read and written, which is why this is
+// a few loops over the C Data structs rather than a vendored Arrow library.
+//
+// The ABI is mirrored here rather than taken from chdb.h, so the addon still
+// builds against an older header, and resolved at run time, so it still loads
+// against an older libchdb, where ScalarFunctionsAvailable() is false.
+//===--------------------------------------------------------------------===//
+
+enum : uint32_t {
+  SCALAR_FUNCTION_VOLATILE = 1u << 0,
+  SCALAR_FUNCTION_SPECIAL_NULL_HANDLING = 1u << 1,
+  SCALAR_FUNCTION_BINARY_STRINGS = 1u << 2,
+};
+
+// chdb_scalar_function_options, versioned by its size.
+struct ScalarFunctionOptions {
+  size_t struct_size;
+  const char * const * argument_types;
+  size_t argument_count;
+  const char * return_type;
+  uint32_t flags;
+  int (*callback)(void *, chdb_arrow_schema, chdb_arrow_array, chdb_arrow_schema, chdb_arrow_array, char *, size_t);
+  void * user_data;
+  void (*destroy)(void *);
+};
+
+struct ScalarFunctionAbi {
+  chdb_result * (*create)(chdb_connection, const char *, const ScalarFunctionOptions *) = nullptr;
+  chdb_result * (*drop)(chdb_connection, const char *) = nullptr;
+};
+
+static const ScalarFunctionAbi & scalarFunctionAbi() {
+  static const ScalarFunctionAbi abi = [] {
+    ScalarFunctionAbi found;
+    // Look in the library that provides chdb_connect rather than anywhere in
+    // the process, which can hold another libchdb. The handle stays open:
+    // libchdb is never unloaded anyway.
+    Dl_info info;
+    if (!dladdr(reinterpret_cast<void *>(&chdb_connect), &info) || !info.dli_fname) return found;
+    void * library = dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
+    if (!library) return found;
+    found.create = reinterpret_cast<decltype(found.create)>(dlsym(library, "chdb_create_scalar_function"));
+    found.drop = reinterpret_cast<decltype(found.drop)>(dlsym(library, "chdb_drop_scalar_function"));
+    if (!found.create || !found.drop) found = {};
+    return found;
+  }();
+  return abi;
+}
+
+// Which environment registered each function this addon registered and has
+// not dropped, so a Worker's functions are dropped when it exits. Only JS
+// threads use it.
+static std::mutex & scalarNamesMutex() {
+  static auto * mu = new std::mutex;
+  return *mu;
+}
+static std::unordered_map<std::string, ScalarFunctionHost *> & scalarNames() {
+  static auto * names = new std::unordered_map<std::string, ScalarFunctionHost *>;
+  return *names;
+}
+
+// How an argument's values are laid out: one bit each, a fixed number of bytes
+// each, or 32-bit offsets into a data buffer.
+struct ArrowValueLayout {
+  enum Kind { Bits, Fixed, Variable } kind;
+  size_t width;
+};
+
+static bool argumentLayout(const char * format, ArrowValueLayout & layout) {
+  if (!format) return false;
+  const std::string f = format;
+  if (f == "b") layout = {ArrowValueLayout::Bits, 0};
+  else if (f == "c" || f == "C") layout = {ArrowValueLayout::Fixed, 1};
+  else if (f == "s" || f == "S") layout = {ArrowValueLayout::Fixed, 2};
+  else if (f == "i" || f == "I" || f == "f" || f == "tdD") layout = {ArrowValueLayout::Fixed, 4};
+  else if (f == "l" || f == "L" || f == "g") layout = {ArrowValueLayout::Fixed, 8};
+  else if (f.size() >= 4 && f.compare(0, 2, "ts") == 0 && std::strchr("smun", f[2]) && f[3] == ':')
+    layout = {ArrowValueLayout::Fixed, 8};
+  else if (f == "u" || f == "z") layout = {ArrowValueLayout::Variable, 0};
+  else if (f.compare(0, 2, "w:") == 0 && f.size() > 2 && f.size() <= 11 &&
+           f.find_first_not_of("0123456789", 2) == std::string::npos)
+    layout = {ArrowValueLayout::Fixed, static_cast<size_t>(std::strtoull(f.c_str() + 2, nullptr, 10))};
+  else
+    return false;
+  return layout.kind != ArrowValueLayout::Fixed || layout.width > 0;
+}
+
+// The functions from here to runScalarCall run for every block on the JS
+// thread, which can be a Worker being terminated. They use N-API directly and
+// check every status: node-addon-api turns a call that fails there into a
+// fatal error.
+
+static napi_value newArrayBuffer(napi_env env, size_t size, uint8_t *& data) {
+  void * bytes = nullptr;
+  napi_value buffer = nullptr;
+  if (napi_create_arraybuffer(env, size, &bytes, &buffer) != napi_ok) return nullptr;
+  data = static_cast<uint8_t *>(bytes);
+  return buffer;
+}
+
+// A bitmap starting at bit `offset`, copied so that it starts at bit 0.
+static napi_value copyBits(napi_env env, const void * source, int64_t offset, int64_t rows) {
+  const size_t size = static_cast<size_t>((rows + 7) / 8);
+  uint8_t * out = nullptr;
+  napi_value buffer = newArrayBuffer(env, size, out);
+  if (!buffer) return nullptr;
+  const auto * in = static_cast<const uint8_t *>(source);
+  if (offset % 8 == 0) {
+    if (size) std::memcpy(out, in + offset / 8, size);
+  } else {
+    std::memset(out, 0, size);
+    for (int64_t row = 0; row < rows; ++row) {
+      const int64_t bit = offset + row;
+      if (in[bit / 8] & (1u << (bit % 8))) out[row / 8] |= static_cast<uint8_t>(1u << (row % 8));
+    }
+  }
+  return buffer;
+}
+
+static napi_value copyBytes(napi_env env, const void * source, size_t size) {
+  uint8_t * out = nullptr;
+  napi_value buffer = newArrayBuffer(env, size, out);
+  if (buffer && size) std::memcpy(out, source, size);
+  return buffer;
+}
+
+// One argument as [format, nullCount, validity | null, values, data | null],
+// copied out of the child at `index` of the argument struct array.
+static napi_value argumentColumn(napi_env env, const AbiSchema & schema, const AbiArray & array,
+                                 int64_t parentOffset, int64_t rows, size_t index, std::string & error) {
+  const std::string which = "argument " + std::to_string(index + 1);
+  ArrowValueLayout layout;
+  if (!argumentLayout(schema.format, layout)) {
+    error = which + " arrived as Arrow format '" + std::string(schema.format ? schema.format : "") +
+            "', which scalar functions cannot read";
+    return nullptr;
+  }
+  const int64_t offset = parentOffset + array.offset;
+  const int64_t buffers = layout.kind == ArrowValueLayout::Variable ? 3 : 2;
+  if (array.offset < 0 || array.length < parentOffset + rows || array.n_buffers < buffers || !array.buffers ||
+      (rows > 0 && !array.buffers[1]) || (layout.kind == ArrowValueLayout::Variable && !array.buffers[2])) {
+    error = which + " has an Arrow layout scalar functions cannot read";
+    return nullptr;
+  }
+  const bool hasValidity = array.null_count != 0 && array.buffers[0];
+  napi_value validity = nullptr, values = nullptr, data = nullptr;
+  if (hasValidity) validity = copyBits(env, array.buffers[0], offset, rows);
+  switch (layout.kind) {
+    case ArrowValueLayout::Bits:
+      values = copyBits(env, array.buffers[1], offset, rows);
+      break;
+    case ArrowValueLayout::Fixed:
+      values = copyBytes(env, static_cast<const uint8_t *>(array.buffers[1]) + offset * layout.width,
+                         static_cast<size_t>(rows) * layout.width);
+      break;
+    case ArrowValueLayout::Variable: {
+      const auto * offsets = static_cast<const int32_t *>(array.buffers[1]) + offset;
+      const int32_t first = rows > 0 ? offsets[0] : 0;
+      const int32_t last = rows > 0 ? offsets[rows] : 0;
+      if (first < 0 || last < first) {
+        error = which + " has invalid Arrow offsets";
+        return nullptr;
+      }
+      uint8_t * rebased = nullptr;
+      values = newArrayBuffer(env, static_cast<size_t>(rows + 1) * sizeof(int32_t), rebased);
+      if (values) {
+        for (int64_t row = 0; row <= rows; ++row) {
+          const int32_t value = rows > 0 ? offsets[row] - first : 0;
+          std::memcpy(rebased + row * sizeof(int32_t), &value, sizeof(value));
+        }
+      }
+      data = copyBytes(env, static_cast<const uint8_t *>(array.buffers[2]) + first, static_cast<size_t>(last - first));
+      break;
+    }
+  }
+  napi_value column = nullptr, format = nullptr, nulls = nullptr, null = nullptr;
+  if (!values || (hasValidity && !validity) || (layout.kind == ArrowValueLayout::Variable && !data) ||
+      napi_create_array_with_length(env, 5, &column) != napi_ok ||
+      napi_create_string_utf8(env, schema.format, NAPI_AUTO_LENGTH, &format) != napi_ok ||
+      napi_create_double(env, static_cast<double>(array.null_count), &nulls) != napi_ok ||
+      napi_get_null(env, &null) != napi_ok ||
+      napi_set_element(env, column, 0, format) != napi_ok ||
+      napi_set_element(env, column, 1, nulls) != napi_ok ||
+      napi_set_element(env, column, 2, validity ? validity : null) != napi_ok ||
+      napi_set_element(env, column, 3, values) != napi_ok ||
+      napi_set_element(env, column, 4, data ? data : null) != napi_ok) {
+    error = "cannot copy " + which + " into JavaScript";
+    return nullptr;
+  }
+  return column;
+}
+
+// What a function returned, in memory the result array owns.
+struct ScalarResult {
+  const char * format = nullptr;
+  int width = 0;  // bytes per value; 0 for bits, -1 for offsets and data
+  int64_t length = 0;
+  int64_t nullCount = 0;
+  std::vector<uint8_t> validity, values, data;
+  const void * buffers[3] = {};
+};
+
+// The formats dispatch answers with (src/scalar-function.ts).
+static bool resultFormat(const std::string & format, const char *& name, int & width) {
+  static const struct { const char * format; int width; } formats[] = {
+    {"b", 0}, {"g", 8}, {"l", 8}, {"L", 8}, {"tsm:UTC", 8}, {"tdD", 4}, {"z", -1},
+  };
+  for (const auto & candidate : formats) {
+    if (format == candidate.format) {
+      name = candidate.format;
+      width = candidate.width;
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool stringValue(napi_env env, napi_value value, std::string & out) {
+  size_t length = 0;
+  if (napi_get_value_string_utf8(env, value, nullptr, 0, &length) != napi_ok) return false;
+  out.assign(length, '\0');
+  return napi_get_value_string_utf8(env, value, out.data(), length + 1, &length) == napi_ok;
+}
+
+static bool typedArrayBytes(napi_env env, napi_value value, const uint8_t *& data, size_t & size) {
+  bool isTypedArray = false;
+  napi_typedarray_type type;
+  size_t length = 0;
+  void * bytes = nullptr;
+  if (napi_is_typedarray(env, value, &isTypedArray) != napi_ok || !isTypedArray ||
+      napi_get_typedarray_info(env, value, &type, &length, &bytes, nullptr, nullptr) != napi_ok)
+    return false;
+  size_t width = 8;
+  switch (type) {
+    case napi_int8_array: case napi_uint8_array: case napi_uint8_clamped_array: width = 1; break;
+    case napi_int16_array: case napi_uint16_array: width = 2; break;
+    case napi_int32_array: case napi_uint32_array: case napi_float32_array: width = 4; break;
+    default: break;
+  }
+  data = static_cast<const uint8_t *>(bytes);
+  size = length * width;
+  return true;
+}
+
+// dispatch's [format, nullCount, validity, values, data], checked against the
+// row count before chDB reads any of it.
+static std::unique_ptr<ScalarResult> scalarResultFrom(napi_env env, napi_value out, int64_t rows, std::string & error) {
+  error = "the function's result came back malformed from its dispatcher";
+  bool isArray = false;
+  napi_value part[5];
+  if (napi_is_array(env, out, &isArray) != napi_ok || !isArray) return nullptr;
+  for (uint32_t i = 0; i < 5; ++i)
+    if (napi_get_element(env, out, i, &part[i]) != napi_ok) return nullptr;
+  auto result = std::make_unique<ScalarResult>();
+  std::string format;
+  if (!stringValue(env, part[0], format) || !resultFormat(format, result->format, result->width) ||
+      napi_get_value_int64(env, part[1], &result->nullCount) != napi_ok)
+    return nullptr;
+  result->length = rows;
+  if (result->nullCount < 0 || result->nullCount > rows) return nullptr;
+
+  const size_t bitmapSize = static_cast<size_t>((rows + 7) / 8);
+  const uint8_t * bytes = nullptr;
+  size_t size = 0;
+  if (result->nullCount > 0) {
+    if (!typedArrayBytes(env, part[2], bytes, size) || size < bitmapSize) return nullptr;
+    result->validity.assign(bytes, bytes + bitmapSize);
+  }
+  if (!typedArrayBytes(env, part[3], bytes, size)) return nullptr;
+  if (result->width >= 0) {
+    const size_t needed = result->width == 0 ? bitmapSize : static_cast<size_t>(rows) * result->width;
+    if (size < needed) return nullptr;
+    result->values.assign(bytes, bytes + needed);
+  } else {
+    const size_t offsetsSize = static_cast<size_t>(rows + 1) * sizeof(int32_t);
+    if (size < offsetsSize) return nullptr;
+    result->values.assign(bytes, bytes + offsetsSize);
+    int32_t previous = 0;
+    for (int64_t row = 0; row <= rows; ++row) {
+      int32_t offset;
+      std::memcpy(&offset, result->values.data() + row * sizeof(int32_t), sizeof(offset));
+      if ((row == 0 && offset != 0) || offset < previous) return nullptr;
+      previous = offset;
+    }
+    if (!typedArrayBytes(env, part[4], bytes, size) || size < static_cast<size_t>(previous)) return nullptr;
+    result->data.assign(bytes, bytes + previous);
+  }
+  error.clear();
+  return result;
+}
+
+static void releaseScalarResult(AbiArray * array) {
+  delete static_cast<ScalarResult *>(array->private_data);
+  array->private_data = nullptr;
+  array->release = nullptr;
+}
+
+static void releaseScalarResultSchema(AbiSchema * schema) { schema->release = nullptr; }
+
+static void commitScalarResult(std::unique_ptr<ScalarResult> result, ScalarCall & call) {
+  // A buffer of no bytes still gets an address: Arrow allows only the
+  // validity bitmap to be absent.
+  static const uint8_t empty[8] = {};
+  ScalarResult * owned = result.release();
+  owned->buffers[0] = owned->nullCount ? owned->validity.data() : nullptr;
+  owned->buffers[1] = owned->values.empty() ? empty : owned->values.data();
+  owned->buffers[2] = owned->data.empty() ? empty : owned->data.data();
+  auto & array = *reinterpret_cast<AbiArray *>(call.result);
+  array = {};
+  array.length = owned->length;
+  array.null_count = owned->nullCount;
+  array.n_buffers = owned->width < 0 ? 3 : 2;
+  array.buffers = owned->buffers;
+  array.release = releaseScalarResult;
+  array.private_data = owned;
+  auto & schema = *reinterpret_cast<AbiSchema *>(call.resultSchema);
+  schema = {};
+  schema.format = owned->format;
+  schema.name = "";
+  schema.flags = 2;  // ARROW_FLAG_NULLABLE
+  schema.release = releaseScalarResultSchema;
+}
+
+// The message of the exception a JS call left pending, which dispatch never
+// throws on purpose: a stack overflow, say, or the Worker being terminated.
+static std::string takePendingException(napi_env env) {
+  std::string message = "the function's JavaScript did not complete";
+  napi_value exception = nullptr;
+  if (napi_get_and_clear_last_exception(env, &exception) == napi_ok && exception) {
+    napi_value text = exception, property, string;
+    bool isError = false;
+    std::string value;
+    if (napi_is_error(env, exception, &isError) == napi_ok && isError &&
+        napi_get_named_property(env, exception, "message", &property) == napi_ok)
+      text = property;
+    if (napi_coerce_to_string(env, text, &string) == napi_ok && stringValue(env, string, value))
+      message += ": " + value;
+  }
+  // Leave nothing pending from the steps above either.
+  napi_value ignored;
+  napi_get_and_clear_last_exception(env, &ignored);
+  return message;
+}
+
+static std::unique_ptr<ScalarResult> runScalarCallInScope(napi_env env, ScalarFunction & function,
+                                                          chdb_arrow_schema schemaHandle,
+                                                          chdb_arrow_array argumentsHandle, std::string & error) {
+  const auto * schema = reinterpret_cast<const AbiSchema *>(schemaHandle);
+  const auto * arguments = reinterpret_cast<const AbiArray *>(argumentsHandle);
+  if (!schema || !arguments || !schema->format || std::strcmp(schema->format, "+s") != 0 ||
+      schema->n_children != arguments->n_children || arguments->length < 0 || arguments->offset < 0 ||
+      (schema->n_children > 0 && (!schema->children || !arguments->children))) {
+    error = "chDB passed the arguments in an Arrow layout scalar functions cannot read";
+    return nullptr;
+  }
+  const int64_t rows = arguments->length;
+  napi_value columns = nullptr, rowCount = nullptr, dispatch = nullptr, receiver = nullptr, out = nullptr;
+  if (napi_create_array_with_length(env, static_cast<size_t>(schema->n_children), &columns) != napi_ok) {
+    error = "cannot pass the arguments to JavaScript";
+    return nullptr;
+  }
+  for (int64_t i = 0; i < schema->n_children; ++i) {
+    const AbiSchema * childSchema = schema->children[i];
+    const AbiArray * child = arguments->children[i];
+    if (!childSchema || !child) {
+      error = "chDB passed an argument without its Arrow array";
+      return nullptr;
+    }
+    napi_value column = argumentColumn(env, *childSchema, *child, arguments->offset, rows, static_cast<size_t>(i), error);
+    if (!column) return nullptr;
+    if (napi_set_element(env, columns, static_cast<uint32_t>(i), column) != napi_ok) {
+      error = "cannot pass the arguments to JavaScript";
+      return nullptr;
+    }
+  }
+  // Called through a local handle: the reference can be deleted while this
+  // runs, if the function's JS ends up shutting its own environment down.
+  if (napi_create_double(env, static_cast<double>(rows), &rowCount) != napi_ok ||
+      napi_get_reference_value(env, function.dispatch, &dispatch) != napi_ok || !dispatch ||
+      napi_get_undefined(env, &receiver) != napi_ok) {
+    error = "cannot call the function's JavaScript";
+    return nullptr;
+  }
+  napi_value argv[2] = {columns, rowCount};
+  napi_status status;
+  {
+    ScalarFunctionScope inside;
+    status = napi_call_function(env, receiver, dispatch, 2, argv, &out);
+  }
+  if (status != napi_ok) {
+    error = takePendingException(env);
+    return nullptr;
+  }
+  napi_valuetype type;
+  if (napi_typeof(env, out, &type) == napi_ok && type == napi_string) {
+    if (!stringValue(env, out, error)) error = "the function failed and its message could not be read";
+    return nullptr;
+  }
+  return scalarResultFrom(env, out, rows, error);
+}
+
+static std::unique_ptr<ScalarResult> runScalarCall(napi_env env, ScalarFunction & function,
+                                                   chdb_arrow_schema schemaHandle, chdb_arrow_array argumentsHandle,
+                                                   std::string & error) {
+  napi_handle_scope scope;
+  if (napi_open_handle_scope(env, &scope) != napi_ok) {
+    error = "the function's JavaScript thread cannot run it";
+    return nullptr;
+  }
+  std::unique_ptr<ScalarResult> result = runScalarCallInScope(env, function, schemaHandle, argumentsHandle, error);
+  napi_close_handle_scope(env, scope);
+  return result;
+}
+
+static void writeScalarError(char * buffer, size_t size, const std::string & message) {
+  if (!buffer || size == 0) return;
+  size_t length = std::min(message.size(), size - 1);
+  // The engine passes the text on as the query's error; cut it on a UTF-8
+  // character boundary.
+  if (length < message.size())
+    while (length > 0 && (static_cast<unsigned char>(message[length]) & 0xC0) == 0x80) --length;
+  std::memcpy(buffer, message.data(), length);
+  buffer[length] = '\0';
+}
+
+// chDB's callback, on an engine thread. Nothing thrown here may reach chDB.
+static int callScalarFunction(void * userData, chdb_arrow_schema argumentSchema, chdb_arrow_array arguments,
+                              chdb_arrow_schema resultSchema, chdb_arrow_array result, char * error,
+                              size_t errorSize) noexcept {
+  std::string message;
+  try {
+    auto * function = static_cast<ScalarFunction *>(userData);
+    ScalarCall call{function, argumentSchema, arguments, resultSchema, result};
+    if (function->host->call(call)) return 0;
+    message = std::move(call.error);
+  } catch (const std::exception & e) {
+    message = e.what();
+  } catch (...) {
+    message = "unknown C++ exception";
+  }
+  try {
+    writeScalarError(error, errorSize, message);
+  } catch (...) {
+  }
+  return 1;
+}
+
+// chDB's destroy, on any thread, possibly inside another chDB call.
+static void destroyScalarFunction(void * userData) noexcept {
+  --g_scalar_live;
+  try {
+    ScalarFunctionHost::release(static_cast<ScalarFunction *>(userData));
+  } catch (...) {
+    // Out of memory queueing the release: the reference leaks.
+  }
+}
+
+// The host of this thread's environment, created at its first registration.
+static std::shared_ptr<ScalarFunctionHost> scalarHostForRegistration(Napi::Env env) {
+  if (auto host = t_scalar_host.lock()) return host->alive() ? host : nullptr;
+  auto host = std::make_shared<ScalarFunctionHost>(env);
+  // Added after the thread-safe function, so that it runs first: cleanup hooks
+  // run newest first, and this one releases that function.
+  env.AddCleanupHook([host] {
+    host->shutdown(true);
+    // Nothing can run these functions anymore, so drop them and free their
+    // names. chDB destroys each once no query uses it.
+    const ScalarFunctionAbi & abi = scalarFunctionAbi();
+    if (abi.drop) {
+      std::lock_guard<std::mutex> lock(scalarNamesMutex());
+      auto & names = scalarNames();
+      for (auto it = names.begin(); it != names.end();) {
+        if (it->second != host.get()) { ++it; continue; }
+        chdb_destroy_query_result(abi.drop(nullptr, it->first.c_str()));
+        it = names.erase(it);
+      }
+    }
+    std::lock_guard<std::mutex> lock(scalarHostsMutex());
+    auto & hosts = scalarHosts();
+    hosts.erase(std::remove_if(hosts.begin(), hosts.end(),
+                               [&](const std::weak_ptr<ScalarFunctionHost> & weak) {
+                                 auto live = weak.lock();
+                                 return !live || live == host;
+                               }),
+                hosts.end());
+  });
+  {
+    std::lock_guard<std::mutex> lock(scalarHostsMutex());
+    scalarHosts().push_back(host);
+  }
+  t_scalar_host = host;
+  return host;
+}
+
+// The connection to register through, with g_reg_mu held. A function is
+// process-wide whichever it is, and registering only checks that it is open, so
+// without a Session's any open connection will do: this thread's, else another
+// thread's, else the standalone default, opened for it. Holding the lock across
+// chdb_create_scalar_function keeps the owner from closing it meanwhile.
+static chdb_connection * scalarFunctionConnectionLocked(Napi::Env env, Napi::Value handle, std::string & error) {
+  if (handle.IsExternal()) {
+    auto * conn = static_cast<chdb_connection *>(handle.As<Napi::External<void>>().Data());
+    if (!conn || !*conn || !g_reg.conns.count(conn)) {
+      error = "No active connection available";
+      return nullptr;
+    }
+    return conn;
+  }
+  chdb_connection * any = nullptr;
+  for (chdb_connection * conn : g_reg.conns) {
+    auto owner = g_conn_owner.find(conn);
+    if (owner != g_conn_owner.end() && owner->second == static_cast<napi_env>(env)) return conn;
+    if (!any) any = conn;
+  }
+  if (any) return any;
+  char * message = nullptr;
+  chdb_connection * conn = get_default_conn_locked(&message, env);
+  if (!conn) error = message ? message : "Failed to acquire default connection";
+  free(message);
+  return conn;
+}
+
+static bool scalarFunctionString(Napi::Value value, std::string & out) {
+  if (!value.IsString()) return false;
+  out = value.As<Napi::String>().Utf8Value();
+  // A NUL would end the name or type early at the C boundary.
+  return out.find('\0') == std::string::npos;
+}
+
+// Args: (connection | null, prepared), where prepared is what
+// src/scalar-function.ts built from the definition.
+Napi::Value RegisterScalarFunctionWrapper(const Napi::CallbackInfo & info) {
+  Napi::Env env = info.Env();
+  const ScalarFunctionAbi & abi = scalarFunctionAbi();
+  if (!abi.create) {
+    Napi::Error::New(env, "the loaded libchdb lacks chdb_create_scalar_function").ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
+  if (info.Length() < 2 || !info[1].IsObject()) {
+    Napi::TypeError::New(env, "Usage: connection, scalar function").ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
+  Napi::Object prepared = info[1].As<Napi::Object>();
+  std::string name, returnType;
+  std::vector<std::string> types;
+  Napi::Value typesValue = prepared.Get("parameterTypes"), dispatch = prepared.Get("dispatch");
+  bool valid = scalarFunctionString(prepared.Get("name"), name) &&
+               scalarFunctionString(prepared.Get("returnType"), returnType) &&
+               typesValue.IsArray() && dispatch.IsFunction();
+  for (uint32_t i = 0; valid && i < typesValue.As<Napi::Array>().Length(); ++i) {
+    types.emplace_back();
+    valid = scalarFunctionString(typesValue.As<Napi::Array>().Get(i), types.back());
+  }
+  if (!valid) {
+    Napi::TypeError::New(env, "a scalar function needs a name, parameter and return type names without NUL "
+                              "bytes, and a dispatch function").ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
+  uint32_t flags = 0;
+  if (prepared.Get("volatile").ToBoolean()) flags |= SCALAR_FUNCTION_VOLATILE;
+  if (prepared.Get("specialHandling").ToBoolean()) flags |= SCALAR_FUNCTION_SPECIAL_NULL_HANDLING;
+  if (prepared.Get("binaryStrings").ToBoolean()) flags |= SCALAR_FUNCTION_BINARY_STRINGS;
+
+  std::shared_ptr<ScalarFunctionHost> host = scalarHostForRegistration(env);
+  if (!host) {
+    Napi::Error::New(env, "cannot register a scalar function while this thread shuts down").ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
+  std::string failure;
+  auto function = std::make_unique<ScalarFunction>(
+      ScalarFunction{name, host, Napi::Persistent(dispatch.As<Napi::Function>())});
+  std::vector<const char *> typeNames;
+  for (const std::string & type : types) typeNames.push_back(type.c_str());
+  ScalarFunctionOptions options{};
+  options.struct_size = sizeof(options);
+  options.argument_types = typeNames.empty() ? nullptr : typeNames.data();
+  options.argument_count = typeNames.size();
+  options.return_type = returnType.c_str();
+  options.flags = flags;
+  options.callback = callScalarFunction;
+  options.user_data = function.get();
+  options.destroy = destroyScalarFunction;
+
+  // Counted first: once registered, another thread can drop and destroy it.
+  ++g_scalar_live;
+  {
+    std::lock_guard<std::mutex> names(scalarNamesMutex());
+    std::lock_guard<std::mutex> registry(g_reg_mu);
+    if (chdb_connection * conn = scalarFunctionConnectionLocked(env, info[0], failure)) {
+      chdb_result * result = abi.create(*conn, name.c_str(), &options);
+      if (!result) failure = "chdb_create_scalar_function returned no result";
+      else if (const char * error = chdb_result_error(result)) failure = error;
+      else scalarNames()[name] = host.get();
+      chdb_destroy_query_result(result);
+    }
+  }
+  if (!failure.empty()) {
+    // A failed registration leaves the function with us.
+    --g_scalar_live;
+    Napi::Error::New(env, failure).ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
+  host->registered();
+  function.release();  // chDB's now, until it calls destroyScalarFunction
+  return env.Undefined();
+}
+
+// Args: (name). Needs no connection: functions outlive every connection.
+Napi::Value DropScalarFunctionWrapper(const Napi::CallbackInfo & info) {
+  Napi::Env env = info.Env();
+  const ScalarFunctionAbi & abi = scalarFunctionAbi();
+  if (!abi.drop) {
+    Napi::Error::New(env, "the loaded libchdb lacks chdb_drop_scalar_function").ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
+  std::string name;
+  if (info.Length() < 1 || !scalarFunctionString(info[0], name)) {
+    Napi::TypeError::New(env, "Usage: scalar function name").ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
+  std::string failure;
+  {
+    std::lock_guard<std::mutex> lock(scalarNamesMutex());
+    chdb_result * result = abi.drop(nullptr, name.c_str());
+    if (!result) failure = "chdb_drop_scalar_function returned no result";
+    else if (const char * error = chdb_result_error(result)) failure = error;
+    else scalarNames().erase(name);
+    chdb_destroy_query_result(result);
+  }
+  // A function no query uses is destroyed inside the drop. Delete its JS
+  // reference before returning rather than on a later turn of the loop.
+  if (auto host = t_scalar_host.lock()) host->releaseDestroyed();
+  if (!failure.empty()) Napi::Error::New(env, failure).ThrowAsJavaScriptException();
+  return env.Undefined();
+}
+
+Napi::Value ScalarFunctionsAvailableWrapper(const Napi::CallbackInfo & info) {
+  return Napi::Boolean::New(info.Env(), scalarFunctionAbi().create != nullptr);
+}
+
+Napi::Value ScalarFunctionStatsWrapper(const Napi::CallbackInfo & info) {
+  Napi::Object result = Napi::Object::New(info.Env());
+  result.Set("live", Napi::Number::New(info.Env(), static_cast<double>(g_scalar_live.load())));
+  result.Set("released", Napi::Number::New(info.Env(), static_cast<double>(g_scalar_released.load())));
+  return result;
+}
+
+//===--------------------------------------------------------------------===//
 // Durable V1 engine ABI: chdb_version, chdb_backup_database_n,
 // chdb_restore_database_n, chdb_classify_query_n.
 //
@@ -2816,6 +3900,10 @@ Napi::Value EngineVersionWrapper(const Napi::CallbackInfo &info) {
 // the worker's next query. The backstop is registered again instead; by the
 // time exit() runs it, Node has stopped and joined every worker.
 Napi::Value ExitTeardownWrapper(const Napi::CallbackInfo &info) {
+  // This thread runs no more JS once 'exit' handlers return, so its scalar
+  // functions answer every call with an error from here on, before anything
+  // below can wait for a query that calls one.
+  if (auto host = t_scalar_host.lock()) host->shutdown(true);
   bool started;
   bool busy = g_live_envs.load() > 1;
   {
@@ -2849,49 +3937,55 @@ Napi::Value ExitTeardownWrapper(const Napi::CallbackInfo &info) {
 
 Napi::Object Init(Napi::Env env, Napi::Object exports) {
   // Export the functions
-  exports.Set("Query", Napi::Function::New(env, QueryWrapper));
-  exports.Set("QueryWithParams", Napi::Function::New(env, QueryWithParamsWrapper));
-  exports.Set("QueryWithParamsConnection", Napi::Function::New(env, QueryWithParamsConnectionWrapper));
+  exports.Set("Query", Napi::Function::New(env, outsideScalarFunction<QueryWrapper>));
+  exports.Set("QueryWithParams", Napi::Function::New(env, outsideScalarFunction<QueryWithParamsWrapper>));
+  exports.Set("QueryWithParamsConnection", Napi::Function::New(env, outsideScalarFunction<QueryWithParamsConnectionWrapper>));
 
   // Async query (AsyncWorker -> Promise)
-  exports.Set("QueryAsync", Napi::Function::New(env, QueryAsyncWrapper));
-  exports.Set("QueryAsyncConnection", Napi::Function::New(env, QueryAsyncConnectionWrapper));
+  exports.Set("QueryAsync", Napi::Function::New(env, outsideScalarFunction<QueryAsyncWrapper>));
+  exports.Set("QueryAsyncConnection", Napi::Function::New(env, outsideScalarFunction<QueryAsyncConnectionWrapper>));
 
   // Raw-format passthrough insert
-  exports.Set("InsertRawAsync", Napi::Function::New(env, InsertRawAsyncWrapper));
-  exports.Set("InsertRawAsyncConnection", Napi::Function::New(env, InsertRawAsyncConnectionWrapper));
+  exports.Set("InsertRawAsync", Napi::Function::New(env, outsideScalarFunction<InsertRawAsyncWrapper>));
+  exports.Set("InsertRawAsyncConnection", Napi::Function::New(env, outsideScalarFunction<InsertRawAsyncConnectionWrapper>));
 
   // Streaming query
-  exports.Set("StreamQuery", Napi::Function::New(env, StreamQueryWrapper));
-  exports.Set("StreamFetch", Napi::Function::New(env, StreamFetchWrapper));
-  exports.Set("StreamCancel", Napi::Function::New(env, StreamCancelWrapper));
+  exports.Set("StreamQuery", Napi::Function::New(env, outsideScalarFunction<StreamQueryWrapper>));
+  exports.Set("StreamFetch", Napi::Function::New(env, outsideScalarFunction<StreamFetchWrapper>));
+  exports.Set("StreamCancel", Napi::Function::New(env, outsideScalarFunction<StreamCancelWrapper>));
 
   // Export connection management functions
-  exports.Set("CreateConnection", Napi::Function::New(env, CreateConnectionWrapper));
-  exports.Set("CloseConnection", Napi::Function::New(env, CloseConnectionWrapper));
-  exports.Set("QueryWithConnection", Napi::Function::New(env, QueryWithConnectionWrapper));
+  exports.Set("CreateConnection", Napi::Function::New(env, outsideScalarFunction<CreateConnectionWrapper>));
+  exports.Set("CloseConnection", Napi::Function::New(env, outsideScalarFunction<CloseConnectionWrapper>));
+  exports.Set("QueryWithConnection", Napi::Function::New(env, outsideScalarFunction<QueryWithConnectionWrapper>));
 
   // Durable V1 engine ABI (see the section above).
   exports.Set("EngineVersion", Napi::Function::New(env, EngineVersionWrapper));
-  exports.Set("DurableBackupAsync", Napi::Function::New(env, DurableBackupAsyncWrapper));
-  exports.Set("DurableRestoreAsync", Napi::Function::New(env, DurableRestoreAsyncWrapper));
-  exports.Set("DurableClassifyAsync", Napi::Function::New(env, DurableClassifyAsyncWrapper));
+  exports.Set("DurableBackupAsync", Napi::Function::New(env, outsideScalarFunction<DurableBackupAsyncWrapper>));
+  exports.Set("DurableRestoreAsync", Napi::Function::New(env, outsideScalarFunction<DurableRestoreAsyncWrapper>));
+  exports.Set("DurableClassifyAsync", Napi::Function::New(env, outsideScalarFunction<DurableClassifyAsyncWrapper>));
 
   // Arrow C Data Interface bindings.
-  exports.Set("ArrowRegisterArray", Napi::Function::New(env, ArrowRegisterArrayWrapper));
-  exports.Set("ArrowRegisterStream", Napi::Function::New(env, ArrowRegisterStreamWrapper));
-  exports.Set("ArrowRegisterColumns", Napi::Function::New(env, ArrowRegisterColumnsWrapper));
-  exports.Set("ArrowRegisterBatches", Napi::Function::New(env, ArrowRegisterBatchesWrapper));
-  exports.Set("ArrowRegisterReader", Napi::Function::New(env, ArrowRegisterReaderWrapper));
+  exports.Set("ArrowRegisterArray", Napi::Function::New(env, outsideScalarFunction<ArrowRegisterArrayWrapper>));
+  exports.Set("ArrowRegisterStream", Napi::Function::New(env, outsideScalarFunction<ArrowRegisterStreamWrapper>));
+  exports.Set("ArrowRegisterColumns", Napi::Function::New(env, outsideScalarFunction<ArrowRegisterColumnsWrapper>));
+  exports.Set("ArrowRegisterBatches", Napi::Function::New(env, outsideScalarFunction<ArrowRegisterBatchesWrapper>));
+  exports.Set("ArrowRegisterReader", Napi::Function::New(env, outsideScalarFunction<ArrowRegisterReaderWrapper>));
   exports.Set("ArrowPushReaderBatch", Napi::Function::New(env, ArrowPushReaderBatchWrapper));
   exports.Set("ArrowFinishReader", Napi::Function::New(env, ArrowFinishReaderWrapper));
   exports.Set("ArrowCancelReader", Napi::Function::New(env, ArrowCancelReaderWrapper));
   exports.Set("ArrowLifetimeStats", Napi::Function::New(env, ArrowLifetimeStatsWrapper));
-  exports.Set("ArrowUnregister", Napi::Function::New(env, ArrowUnregisterWrapper));
-  exports.Set("QueryArrowAsync", Napi::Function::New(env, QueryArrowAsyncWrapper));
-  exports.Set("StartArrowStream", Napi::Function::New(env, StartArrowStreamWrapper));
-  exports.Set("FetchArrowStream", Napi::Function::New(env, FetchArrowStreamWrapper));
-  exports.Set("CancelArrowStream", Napi::Function::New(env, CancelArrowStreamWrapper));
+  exports.Set("ArrowUnregister", Napi::Function::New(env, outsideScalarFunction<ArrowUnregisterWrapper>));
+  exports.Set("QueryArrowAsync", Napi::Function::New(env, outsideScalarFunction<QueryArrowAsyncWrapper>));
+  exports.Set("StartArrowStream", Napi::Function::New(env, outsideScalarFunction<StartArrowStreamWrapper>));
+  exports.Set("FetchArrowStream", Napi::Function::New(env, outsideScalarFunction<FetchArrowStreamWrapper>));
+  exports.Set("CancelArrowStream", Napi::Function::New(env, outsideScalarFunction<CancelArrowStreamWrapper>));
+
+  // Scalar user-defined functions (see the section above).
+  exports.Set("RegisterScalarFunction", Napi::Function::New(env, outsideScalarFunction<RegisterScalarFunctionWrapper>));
+  exports.Set("DropScalarFunction", Napi::Function::New(env, outsideScalarFunction<DropScalarFunctionWrapper>));
+  exports.Set("ScalarFunctionsAvailable", Napi::Function::New(env, ScalarFunctionsAvailableWrapper));
+  exports.Set("ScalarFunctionStats", Napi::Function::New(env, ScalarFunctionStatsWrapper));
 
   // For index.js's process 'exit' hook.
   exports.Set("ExitTeardown", Napi::Function::New(env, ExitTeardownWrapper));

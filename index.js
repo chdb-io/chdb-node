@@ -40,6 +40,7 @@ const { arrowTableFromDirect } = require('./dist/arrow-direct.js');
 const { buildInsertSQL } = require('./dist/insert.js');
 const { buildRawInsertPrefix, isRawValues, isStreamValues } = require('./dist/rawInsert.js');
 const { streamInsert } = require('./dist/streamInsert.js');
+const { prepareScalarFunction } = require('./dist/scalar-function.js');
 
 // Map a native/query error into a typed ChdbInsertError (preserving message,
 // clickhouseCode and cause). The engine's "(at row N)" marker is parsed into
@@ -357,6 +358,50 @@ function _assertArrowCore() {
   if (older || (current.every((v, i) => v === minimum[i]) && match[4] && Number(match[4]) < 3)) {
     throw new ChdbBinaryVersionMismatchError(
       `Native Arrow requires chdb-core >= v26.11.0-rc.3 (loaded ${version})`);
+  }
+}
+
+// Scalar functions need chdb_create_scalar_function, which the addon looks up
+// in the loaded libchdb at run time so that an older engine still loads. An
+// installed @chdb/lib-* package can also carry an addon from before this API.
+function assertScalarFunctionAbi() {
+  if (typeof chdbNode.RegisterScalarFunction !== 'function') {
+    throw new ChdbBinaryVersionMismatchError(
+      'This native addon predates scalar functions; install a @chdb/lib-* package built with them');
+  }
+  if (!chdbNode.ScalarFunctionsAvailable()) {
+    throw new ChdbBinaryVersionMismatchError(
+      'Scalar functions need chdb-core v26.11.2-rc.3 or later: the loaded libchdb ' +
+      `(${chdbNode.EngineVersion()}) lacks the scalar function ABI`);
+  }
+}
+
+// connection is a Session's, or null for any connection already open (this
+// thread's first), else the standalone default. Functions are process-wide
+// whichever it is.
+function registerScalarFunctionOn(connection, definition) {
+  const prepared = prepareScalarFunction(definition); // TypeError on a malformed definition
+  assertScalarFunctionAbi();
+  try {
+    chdbNode.RegisterScalarFunction(connection, prepared);
+  } catch (e) {
+    throw asQueryError(e);
+  }
+}
+
+function registerScalarFunction(definition) {
+  registerScalarFunctionOn(null, definition);
+}
+
+function dropScalarFunction(name) {
+  if (typeof name !== 'string' || name === '' || name.includes('\0')) {
+    throw new TypeError('dropScalarFunction takes the name of a scalar function');
+  }
+  assertScalarFunctionAbi();
+  try {
+    chdbNode.DropScalarFunction(name);
+  } catch (e) {
+    throw asQueryError(e);
   }
 }
 
@@ -984,6 +1029,18 @@ class Session {
     return runExclusiveParam(globalParamChain, () => chdbNode.QueryAsyncConnection(this.connection, sql, format, bound), opts);
   }
 
+  // Scalar functions are process-wide, not tied to this session: registering
+  // only borrows its connection, and dropping needs none, so this drops a
+  // function whichever connection registered it.
+  registerScalarFunction(definition) {
+    if (!this.connection) throw new ChdbClosedError("No active connection available");
+    registerScalarFunctionOn(this.connection, definition);
+  }
+
+  dropScalarFunction(name) {
+    dropScalarFunction(name);
+  }
+
   // v3 insert. Same dispatch as the standalone insert(): row arrays -> inline
   // VALUES; raw bytes + format -> passthrough; stream + format -> backpressured
   // stream insert. Executed async; never reads stdin (closes #26).
@@ -1230,6 +1287,7 @@ function _arrowUnregister(connection, tableName, token, defer = true) {
 
 module.exports = {
   query, queryBind, queryAsync, queryBindAsync, insert,
+  registerScalarFunction, dropScalarFunction,
   Session, version, drainPending,
   _closeAllSessions, _drainPendingOps,
   _arrowRegisterColumns, _arrowRegisterBatches, _arrowRegisterReader,

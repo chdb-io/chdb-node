@@ -10,7 +10,10 @@
       "libraries": [ "<(module_root_dir)/libchdb.so" ],
       "cflags!": [ "-fno-exceptions" ],
       "cflags_cc!": [ "-fno-exceptions" ],
-      "defines": [ "NAPI_DISABLE_CPP_EXCEPTIONS" ],
+      # A Worker being terminated cannot throw: napi_throw fails, and without
+      # the second define node-addon-api makes that a fatal error, which a
+      # terminated Worker reaches whenever a synchronous call it was in fails.
+      "defines": [ "NAPI_DISABLE_CPP_EXCEPTIONS", "NODE_API_SWALLOW_UNTHROWABLE_EXCEPTIONS" ],
       "conditions": [
         ["OS=='linux'", {
           # Carry the C++ runtime inside the addon. Linked dynamically it demands
@@ -25,7 +28,10 @@
           # newer libc symbols along with it, so the release build also links in
           # an old-glibc container (scripts/build-addon-portable.sh), and
           # scripts/assert-runtime-baseline.sh checks what comes out.
-          "ldflags": [ "-static-libstdc++", "-static-libgcc" ]
+          "ldflags": [ "-static-libstdc++", "-static-libgcc" ],
+          # dlopen/dlsym, which find the scalar function ABI at run time, live
+          # in libdl up to glibc 2.33, and so on the old-glibc link host.
+          "libraries": [ "-ldl" ]
         }],
         ["OS=='mac'", {
           # The same failure mode as the Linux branch above, by a different
