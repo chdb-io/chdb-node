@@ -85,6 +85,10 @@ time.
   one. `test/v3/layer3/arrow-input.test.ts` needs the rebuilt addon.
 - The GC fallback test needs `--expose-gc`; it's wired via `execArgv` in
   `vitest.config.ts` and self-skips if unavailable.
+- `test/v3/scalar-function.test.ts` fails, rather than skips, on an engine
+  without the scalar function ABI (chdb-core < v26.11.2-rc.3). Run it with
+  `CHDB_TEST_SCALAR_FUNCTION_ABI=absent` against such an engine to check the
+  other side: that the addon still loads there and reports `CHDB_ABI`.
 - Legacy v2 byte-compat tests stay on mocha (`npm test`) as the untouched
   regression anchor.
 
