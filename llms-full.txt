@@ -39,6 +39,18 @@ queryBindAsync(sql, params, opts?) -> Promise<ChdbResult>
 insert(params) -> Promise<InsertSummary>
   Default-connection insert. See Session.insert for the param shapes.
 
+registerScalarFunction(def) -> void
+  A JS function callable from SQL by def.name (needs chdb-core >= v26.11.2-rc.3; older
+  engines throw CHDB_ABI). def: { name, parameterTypes: ['Int64', ...], returnType:
+  'Nullable(String)', rowFunction(...args) | batchFunction(columns, rowCount) -> values,
+  volatile?, specialHandling?, binaryStrings? }. Called once per block, on the thread that
+  registered it; works from sync and async queries alike. Types: Bool<->boolean, 8-32-bit
+  ints and floats<->number, Int64/UInt64<->bigint, String/FixedString<->string (Uint8Array
+  with binaryStrings), Date/Date32/DateTime/DateTime64<->Date, NULL<->null; others are
+  refused at registration. The registry is process-wide: every connection sees it until
+  dropScalarFunction(name).
+dropScalarFunction(name) -> void
+
 ChdbResult:
   .text() -> string                 formatted output
   .bytes() -> Uint8Array            raw bytes (Arrow IPC when format:'arrow')
@@ -58,6 +70,7 @@ class Session(path?='', opts?)
     .insert(params) -> Promise<InsertSummary>
     .queryStream(sql, opts?) -> ChdbQueryStream               (real chunked stream)
     .queryStreamBind(sql, params, opts?) -> ChdbQueryStream   (streaming + bound params)
+    .registerScalarFunction(def) / .dropScalarFunction(name)  (process-wide, as above)
     .close()                                                  (idempotent; alias cleanup())
     .open -> boolean
   Supports `using s = new Session()` (Symbol.dispose / asyncDispose).

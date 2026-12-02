@@ -40,6 +40,7 @@ const { arrowTableFromDirect } = require('./dist/arrow-direct.js');
 const { buildInsertSQL } = require('./dist/insert.js');
 const { buildRawInsertPrefix, isRawValues, isStreamValues } = require('./dist/rawInsert.js');
 const { streamInsert } = require('./dist/streamInsert.js');
+const { prepareScalarFunction } = require('./dist/scalar-function.js');
 
 // Map a native/query error into a typed ChdbInsertError (preserving message,
 // clickhouseCode and cause). The engine's "(at row N)" marker is parsed into
@@ -360,6 +361,77 @@ function _assertArrowCore() {
   }
 }
 
+// Scalar functions need chdb_create_scalar_function, which the addon looks up
+// in the loaded libchdb at run time so that an older engine still loads. An
+// installed @chdb/lib-* package can also carry an addon from before this API.
+function assertScalarFunctionAbi() {
+  if (typeof chdbNode.RegisterScalarFunction !== 'function') {
+    throw new ChdbBinaryVersionMismatchError(
+      'This native addon predates scalar functions; install a @chdb/lib-* package built with them');
+  }
+  if (!chdbNode.ScalarFunctionsAvailable()) {
+    throw new ChdbBinaryVersionMismatchError(
+      'Scalar functions need chdb-core v26.11.2-rc.3 or later: the loaded libchdb ' +
+      `(${chdbNode.EngineVersion()}) lacks the scalar function ABI`);
+  }
+}
+
+// connection is a Session's, or null for any connection already open (this
+// thread's first), else the standalone default. Functions are process-wide
+// whichever it is.
+function registerScalarFunctionOn(connection, definition) {
+  const prepared = prepareScalarFunction(definition); // TypeError on a malformed definition
+  assertScalarFunctionAbi();
+  try {
+    chdbNode.RegisterScalarFunction(connection, prepared);
+  } catch (e) {
+    throw asQueryError(e);
+  }
+}
+
+function registerScalarFunction(definition) {
+  registerScalarFunctionOn(null, definition);
+}
+
+function dropScalarFunction(name) {
+  if (typeof name !== 'string' || name === '' || name.includes('\0')) {
+    throw new TypeError('dropScalarFunction takes the name of a scalar function');
+  }
+  assertScalarFunctionAbi();
+  try {
+    chdbNode.DropScalarFunction(name);
+  } catch (e) {
+    throw asQueryError(e);
+  }
+}
+
+// A scalar function's JS cannot reach chDB: the addon refuses every call that
+// would, since the query that called the function is waiting for it. A close
+// or a cancel marks itself done before its native call, which runs now or once
+// earlier work drains, so it asks first and a refusal leaves it as it was. An
+// addon from before scalar functions cannot be inside one.
+function assertOutsideScalarFunction() {
+  if (typeof chdbNode.AssertOutsideScalarFunction !== 'function') return;
+  try {
+    chdbNode.AssertOutsideScalarFunction();
+  } catch (e) {
+    throw asQueryError(e);
+  }
+}
+
+// For what an AbortSignal does: abort() runs its listeners where it is called,
+// and a listener that throws is an uncaught exception. Inside a scalar function
+// the action waits until the function has returned.
+function whenOutsideScalarFunction(action) {
+  try {
+    assertOutsideScalarFunction();
+  } catch (_) {
+    setTimeout(action, 0);
+    return;
+  }
+  action();
+}
+
 // One materialized chunk of a streaming result.
 class StreamChunk {
   constructor(bytes, numRows, format) {
@@ -457,6 +529,9 @@ class ChdbQueryStream {
 
   cancel() {
     if (this._closed) return;
+    // The destroy below swallows what StreamCancel throws, so a refusal from
+    // inside a scalar function would leave this closed and the stream running.
+    assertOutsideScalarFunction();
     this._closed = true;
     const destroy = () => {
       try { chdbNode.StreamCancel(this._handle); } catch (_) { /* best effort */ }
@@ -486,7 +561,7 @@ class ChdbArrowReader {
     this._inflight = null;
     this._iterating = false;
     this._signal = signal;
-    this._onAbort = signal ? () => this.cancel() : null;
+    this._onAbort = signal ? () => whenOutsideScalarFunction(() => this.cancel()) : null;
     if (signal) signal.addEventListener('abort', this._onAbort, { once: true });
     this.schema = null; // available after the first fetch, even for zero rows
     activeStreams.add(this);
@@ -548,6 +623,8 @@ class ChdbArrowReader {
 
   cancel() {
     if (this._closed) return;
+    // As for ChdbQueryStream.cancel(): refused before anything is marked.
+    assertOutsideScalarFunction();
     this._closed = true;
     this._removeAbortListener();
     const destroy = () => {
@@ -984,6 +1061,18 @@ class Session {
     return runExclusiveParam(globalParamChain, () => chdbNode.QueryAsyncConnection(this.connection, sql, format, bound), opts);
   }
 
+  // Scalar functions are process-wide, not tied to this session: registering
+  // only borrows its connection, and dropping needs none, so this drops a
+  // function whichever connection registered it.
+  registerScalarFunction(definition) {
+    if (!this.connection) throw new ChdbClosedError("No active connection available");
+    registerScalarFunctionOn(this.connection, definition);
+  }
+
+  dropScalarFunction(name) {
+    dropScalarFunction(name);
+  }
+
   // v3 insert. Same dispatch as the standalone insert(): row arrays -> inline
   // VALUES; raw bytes + format -> passthrough; stream + format -> backpressured
   // stream insert. Executed async; never reads stdin (closes #26).
@@ -1035,9 +1124,14 @@ class Session {
   }
 
   // close(): release the connection and (for temp sessions) remove the temp
-  // dir. Idempotent and never throws.
+  // dir. Idempotent, and throws only from inside a scalar function.
   close() {
     if (this.#closed) return;
+    // Everything below swallows what the addon throws, so a refusal from inside
+    // a scalar function would leave this session closed and its connection
+    // open: the engine would keep its data directory bound for good. Refused
+    // first instead, the session stays usable and closes once that returns.
+    assertOutsideScalarFunction();
     this.#closed = true;
     openSessions.delete(this);
     // Deregister the opt-in signal handler so its closure (which retains `this`)
@@ -1208,6 +1302,10 @@ function _arrowUnregister(connection, tableName, token, defer = true) {
     arrowRegistrations.delete(token);
     return true;
   }
+  // release() below forgets the registration even when the addon refuses to
+  // unregister it, as it does from inside a scalar function. The source could
+  // then never be unregistered, so the refusal comes first, deferred or not.
+  assertOutsideScalarFunction();
   if (arrowBusy() && !defer) {
     throw new Error('Cannot refresh an Arrow source while a query or stream is active');
   }
@@ -1230,8 +1328,11 @@ function _arrowUnregister(connection, tableName, token, defer = true) {
 
 module.exports = {
   query, queryBind, queryAsync, queryBindAsync, insert,
+  registerScalarFunction, dropScalarFunction,
   Session, version, drainPending,
   _closeAllSessions, _drainPendingOps,
+  _assertOutsideScalarFunction: assertOutsideScalarFunction,
+  _whenOutsideScalarFunction: whenOutsideScalarFunction,
   _arrowRegisterColumns, _arrowRegisterBatches, _arrowRegisterReader,
   _assertArrowCore,
   _arrowPushReaderBatch, _arrowFinishReader, _arrowCancelReader, _arrowUnregister,

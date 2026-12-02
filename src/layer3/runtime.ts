@@ -108,6 +108,10 @@ export interface Runtime {
   _arrowCancelReader(handle: unknown): void
   /** Remove a registered table, optionally deferring until native scans drain. */
   _arrowUnregister(connection: unknown, tableName: string, token: unknown, defer?: boolean): boolean
+  /** Throw what the addon throws from inside a scalar function, which cannot reach chDB. */
+  _assertOutsideScalarFunction(): void
+  /** Run `action` now, or once the scalar function this is called from has returned. */
+  _whenOutsideScalarFunction(action: () => void): void
 }
 
 let cached: Runtime | undefined

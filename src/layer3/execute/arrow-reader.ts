@@ -122,6 +122,9 @@ export async function registerArrowReader(
     get rowsSubmitted() { return rowsSubmitted },
     async close() {
       if (!closing) {
+        // From inside a scalar function the unregister below is refused. Refuse
+        // before anything is marked, so the reader can be closed once that returns.
+        rt._assertOutsideScalarFunction()
         closing = true
         if (onAbort) opts.signal!.removeEventListener('abort', onAbort)
         rt._arrowCancelReader(native)
@@ -137,7 +140,8 @@ export async function registerArrowReader(
   }
   readerFinalizers.register(result, { rt, native, conn, name, token }, result)
   if (opts.signal) {
-    onAbort = () => { void result.close() }
+    // abort() runs this where it is called, which can be inside a scalar function.
+    onAbort = () => { rt._whenOutsideScalarFunction(() => { void result.close() }) }
     if (opts.signal.aborted) onAbort()
     else opts.signal.addEventListener('abort', onAbort, { once: true })
   }

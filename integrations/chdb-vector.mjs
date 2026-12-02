@@ -25,6 +25,12 @@ const METRIC_FN = { cosine: 'cosineDistance', euclidean: 'L2Distance' }
 const HNSW_GRANULARITY = 100000000
 const IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/
 const META_TABLE = '__chdb_vector_meta'
+// From chdb-core v26.11.2-rc.3 an engine refuses a vector_similarity index on a
+// ReplacingMergeTree unless this MergeTree setting allows it, because SELECT ...
+// FINAL using the index may return wrong results. This store reads FINAL for its
+// upserts and had exactly that behaviour before the setting existed, so it opts
+// in where the engine knows the setting, and an older engine needs no clause.
+const SPECIALIZED_INDEX_SETTING = 'allow_vector_similarity_index_in_specialized_merge_tree'
 
 function assertIdent(name) {
   if (typeof name !== 'string' || !IDENT.test(name)) {
@@ -35,12 +41,18 @@ function assertIdent(name) {
 
 export class ChDBVector extends MastraVector {
   #session
+  #indexTableSettings
 
   /** @param {{ session?: any, path?: string, id?: string }} [opts] reuse a chdb Session, or bind a path (':memory:' default). */
   constructor(opts = {}) {
     super({ id: opts.id ?? 'chdb' })
     this.#session = opts.session ?? new Session(opts.path ?? '')
     this.#session.query('SET allow_experimental_vector_similarity_index = 1', 'CSV')
+    const known = this.#session.query(
+      `SELECT count() FROM system.merge_tree_settings WHERE name = '${SPECIALIZED_INDEX_SETTING}'`,
+      'CSV',
+    )
+    this.#indexTableSettings = known.trim() === '1' ? ` SETTINGS ${SPECIALIZED_INDEX_SETTING} = 1` : ''
     this.#session.query(
       `CREATE TABLE IF NOT EXISTS ${META_TABLE} (name String, dimension UInt32, metric String, _updated Int64)` +
         ` ENGINE = ReplacingMergeTree(_updated) ORDER BY name`,
@@ -65,7 +77,7 @@ export class ChDBVector extends MastraVector {
         // Reject wrong-length vectors at the engine: a mismatched dimension would
         // otherwise insert silently and corrupt the HNSW graph.
         `CONSTRAINT check_dim CHECK length(vector) = ${dim}` +
-        `) ENGINE = ReplacingMergeTree(_v) ORDER BY id`,
+        `) ENGINE = ReplacingMergeTree(_v) ORDER BY id${this.#indexTableSettings}`,
       'CSV',
     )
     await this.#session.queryBindAsync(

@@ -147,6 +147,7 @@ somewhere later.
 | Arrow IPC **output** (`format: 'arrow'` + `toArrow()`) | ✅ |
 | AbortSignal / timeout | ✅ (single-shot is honest: rejects early; native runs to completion) |
 | Direct Arrow **scan**, reader, typed results, and bulk insert | ✅ with the matching native package |
+| Scalar functions written in JavaScript (`registerScalarFunction`) | ✅ needs chdb-core ≥ v26.11.2-rc.3 |
 | Arrow zero-copy (M2, `{ zeroCopy: true }`) | ⏳ follow-up |
 | chDB ↔ `@clickhouse/client` integration (`chdb/connection`, **experimental**) | ✅ |
 | Durable V1 control plane (`chdb/durable`, **experimental**) | ✅ pure TS, engine injected |
@@ -156,7 +157,124 @@ somewhere later.
 See the [Arrow guide](docs/arrow.md) for examples, lifecycle rules, and the
 difference between direct C Data/C Stream and the existing Arrow IPC path.
 The direct APIs require chdb-core v26.11.0-rc.3 or newer. This release pins
-v26.11.1 and packages its native library for each supported platform.
+v26.11.2-rc.3 and packages its native library for each supported platform.
+
+### Scalar functions written in JavaScript
+
+`registerScalarFunction` makes a JS function callable from SQL. It needs
+chdb-core v26.11.2-rc.3 or newer, the engine this release pins. An older
+libchdb still loads and runs everything else; registering then throws
+`ChdbBinaryVersionMismatchError` (`CHDB_ABI`).
+
+```js
+const { query, registerScalarFunction, dropScalarFunction } = require("chdb");
+
+// Called once per row, with one JS value per argument.
+registerScalarFunction({
+  name: "title_case",
+  parameterTypes: ["String"],
+  returnType: "String",
+  rowFunction: (s) => s.replace(/\b\w/g, (c) => c.toUpperCase()),
+});
+
+// Called once per block of rows: columns[i][r] is argument i of row r.
+registerScalarFunction({
+  name: "weighted",
+  parameterTypes: ["Float64", "Float64"],
+  returnType: "Float64",
+  batchFunction: ([prices, weights], rowCount) => prices.map((p, r) => p * weights[r]),
+});
+
+console.log(query(`
+  SELECT title_case(name), weighted(price, quantity)
+  FROM values('name String, price Float64, quantity Float64',
+              ('green tea', 3.5, 2), ('black coffee', 4, 3))`, "CSV"));
+// "Green Tea",7
+// "Black Coffee",12
+
+dropScalarFunction("title_case");
+dropScalarFunction("weighted");
+```
+
+chDB calls a function once per block of rows, not once per row: a
+`rowFunction` is looped over the block in JS, and a `batchFunction` gets the
+whole block and returns one value per row. Either way a block crosses into JS
+once.
+
+| ClickHouse type | Argument arrives as | Result may be |
+| --- | --- | --- |
+| `Bool` | `boolean` | `boolean` |
+| `Int8`, `Int16`, `Int32`, `UInt8`, `UInt16`, `UInt32`, `Float32`, `Float64` | `number` | `number`; for an integer type, a fraction or a value out of range fails the query |
+| `Int64`, `UInt64` | `bigint` | `bigint`, or an integer `number` |
+| `String`, `FixedString(N)` | `string`, or `Uint8Array` with `binaryStrings` | `string` or `Uint8Array`; a shorter `FixedString` is padded with NUL bytes |
+| `Date`, `Date32`, `DateTime`, `DateTime64(P)` | `Date` | `Date` |
+| NULL | `null` | `null`, for a `Nullable(...)` return type only |
+
+`Nullable(...)` and `LowCardinality(...)` around a type mean the type inside.
+Other types — `Decimal`, `UUID`, `Enum`, `Array`, `Tuple`, `Map`, 128/256-bit
+integers and the rest — are not supported for now and are refused at
+registration with a `TypeError` naming the type. An argument of another type
+that converts without loss, such as an `Int32` for an `Int64`, arrives
+converted. `numbers()` produces `UInt64`, which might not fit an `Int64`, so
+cast it with `toInt64(number)`. A `FixedString(N)` argument keeps the NUL bytes
+that pad it to N bytes.
+
+A `Date` holds milliseconds: a `DateTime64` argument loses any digits beyond
+them (rounded down), and a `DateTime` result, or a `DateTime64` one with fewer
+than three digits, drops the milliseconds it cannot hold, toward 1970 for an
+earlier time. Within the years 1 to 9999, a `Date` or `DateTime` result outside
+the type's range is clamped to it, as `CAST` clamps it, while a `DateTime64`
+result outside its range fails the query, such as one before 1677 or after
+2262 for `DateTime64(9)`. A thrown error fails the query with the error's
+message, as a `ChdbQueryError` with ClickHouse code 754, and so does a result
+of the wrong type, `null` for a type that is not `Nullable`, or a `Promise`: a
+function runs synchronously.
+
+The options:
+
+- **`specialHandling`**: by default, a row with a NULL argument yields NULL
+  without calling the function, and the result type becomes `Nullable`. With
+  `specialHandling: true` the function receives `null` and the return type is
+  kept as declared.
+- **`volatile`**: otherwise a function is assumed to return the same result for
+  the same arguments within a query, so a call with constant arguments, or
+  without any, can be evaluated once for every row. `volatile: true` evaluates
+  it per row, as for a random or counter function.
+- **`binaryStrings`**: `String` and `FixedString` arguments arrive as
+  `Uint8Array` (Node `Buffer`) bytes instead of strings. Without it a `String`
+  or `FixedString` that is not valid UTF-8 fails the query.
+
+**Threads.** A function runs on the JS thread that registered it: the main
+thread, or the `worker_threads` Worker. chDB calls it from several engine
+threads at once and each block waits for that thread, so the function's own
+work does not run in parallel. Every query API can call it — synchronous
+`query`, `queryBind` and `Session.query`, and the async queries, inserts,
+streams and Arrow readers. A synchronous call on the registering thread runs
+the query on a helper thread while that thread serves its functions, so it
+does not deadlock, not even behind an async query on the same connection that
+uses them. While the thread is busy with something else, such as a long JS
+loop or `Atomics.wait`, queries that need its functions wait for it. A
+function cannot call chdb itself: a query, an insert, `session.close()`, a
+stream's or a reader's `cancel()` and closing an Arrow source all throw
+there, since the query that called it is waiting for it, and leave what they
+would have closed open, to close once the function returns. An `AbortSignal`
+aborted inside a function cancels its Arrow reader once the function has
+returned.
+
+**One registry per process.** Unlike DuckDB's per-connection functions, a
+registered function is visible to every connection and `Session` in the
+process, including ones opened later, and it survives closing all of them,
+until `dropScalarFunction(name)`. A query already using a dropped function
+finishes with it. The name must be free: a built-in function (in any case, for
+case-insensitive ones), an aggregate function or another user-defined function
+with that name makes registration fail. `session.registerScalarFunction(def)`
+registers through that session's connection; the standalone
+`registerScalarFunction` uses a connection already open, or else opens the
+standalone default one as `query()` would, so in a Worker register through a
+Session. A Worker's functions are dropped when it exits, and a query still
+calling one fails. See the
+[scalar function design](docs/design/scalar-functions.md) for the threading
+and ownership model.
 
 ### chDB ↔ `@clickhouse/client` integration (`chdb/connection`, experimental)
 
@@ -205,7 +323,7 @@ and the sync policy with `@clickhouse/client`.
 > is injected; Node callers get a default engine over this package's own addon
 > from `chdb/durable/node`.
 >
-> Requires an engine exporting the durable ABI — currently `26.11.0-rc.2`.
+> Requires an engine exporting the durable ABI — currently `26.11.2-rc.3`.
 > Compatibility is a floor rather than an equality: an object records
 > `min_reader` and `backup_format`, and any engine at or above that floor opens
 > it. An object written by `26.7.2-rc.2` stays readable on `26.7.3` and later.
@@ -284,6 +402,7 @@ out.
 - [Layer 1 native binding reviewer guide](docs/design/layer1-native-binding.md): the PR #43 design and implementation map, organized by commit and review feedback.
 - [chDB ↔ `@clickhouse/client` integration (experimental)](docs/design/pluggable-connection.md): the `chdb/connection` surface, the `Connection` interface chdb-node implements, the `.chdb` extension namespace, and the parity-test sync policy.
 - [Durable V1 control plane (experimental)](docs/design/durable-control-plane.md): the `chdb/durable`, `chdb/durable/node` and `chdb/libchdb` subpaths, the `EngineAdapter` seam, lease/fencing/reconcile behaviour, and the V1 boundary.
+- [Scalar functions](docs/design/scalar-functions.md): how blocks reach the JS thread that registered a function, why no entry point deadlocks, and who owns the Arrow buffers on each side.
 
 ### Runtimes
 

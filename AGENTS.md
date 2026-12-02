@@ -9,7 +9,8 @@ read, parse, merge, enrich, and export inside the engine, so row data never ente
 V8 heap and the event loop never blocks. This avoids the usual JS ingestion failures —
 `JSON.parse` freezing the event loop, the ~512 MB V8 string cap, and `number` precision
 loss past 2^53 (e.g. nanosecond timestamps). Custom per-row compute can run as a WASM
-UDF (experimental) inside the engine instead of a `worker_threads` pool.
+UDF (experimental) inside the engine instead of a `worker_threads` pool, or as a JS
+scalar function (`registerScalarFunction`) that SQL calls once per block of rows.
 
 `npm i chdb`. Prebuilt for Linux x64/arm64-glibc and macOS x64/arm64; Windows is
 unsupported (use WSL2).
@@ -65,6 +66,9 @@ const rows = await session('./db').selectFrom('events').selectAll().where('ts', 
   `Session` owns its connection — close it.
 - **Streaming**: `Session.queryStream` / fluent `.stream()` are O(chunk) and cancellable
   (`AbortSignal`); `queryAsync` buffers the whole result.
+- **Scalar functions** are process-wide (every connection sees them until dropped) and run
+  on the thread that registered them; a function cannot call chdb itself, not even to close
+  a session. Needs chdb-core ≥ v26.11.2-rc.3; see the README section.
 - **Errors** are typed (`.code`, `.clickhouseCode`, `.cause`) — never a silent hang or precision loss.
 - **No SQL injection** with `queryBind`, the `sql` tag, or the fluent builder (values bound server-side).
 

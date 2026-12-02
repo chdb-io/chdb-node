@@ -724,7 +724,7 @@ this package:
 
 1. Publish `@chdb/lib-<platform>` packages built from a tree that binds the
    durable ABI. `optionalDependencies` and `update_libchdb.sh` already name
-   `26.11.0-rc.3.1`, and the release workflow derives the subpackage version
+   `26.11.2-rc.3.1`, and the release workflow derives the subpackage version
    from the latter — but this version has not yet been published on npm. The
    currently published rc.2.1 packages do not contain the rc.3 ownership fix.
 

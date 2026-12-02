@@ -503,6 +503,25 @@ describe('the adapter around the addon', () => {
     )
   })
 
+  it('refuses to close from inside a scalar function, and closes once that has returned', async () => {
+    // The addon's refusal, as AssertOutsideScalarFunction throws it there.
+    let insideScalarFunction = true
+    const native = fakeNative({
+      AssertOutsideScalarFunction: () => {
+        if (insideScalarFunction) throw new Error('chDB cannot be called from inside a scalar function')
+      },
+    })
+    const engine = new ChdbNodeEngine({ native })
+    await engine.start({ dataPath: '/tmp/x', backupsAllowedPath: '/tmp/x/backups' })
+    expect(await caught(() => engine.close())).toMatchObject({ message: expect.stringMatching(/inside a scalar function/) })
+    expect(native.closed).toBe(0)
+    // Still open, and closed for real by the next close.
+    await engine.query('SELECT 1', 'CSV')
+    insideScalarFunction = false
+    await engine.close()
+    expect(native.closed).toBe(1)
+  })
+
   it('is safe to close after a failed start', async () => {
     const native = fakeNative({
       CreateConnection: () => {
