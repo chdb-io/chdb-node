@@ -3820,6 +3820,67 @@ Napi::Value ScalarFunctionStatsWrapper(const Napi::CallbackInfo & info) {
   return result;
 }
 
+// A test hook, like ScalarFunctionStats. It runs `dispatch` on argument
+// arrays built from column descriptors as ArrowRegisterColumns builds them,
+// the way the JS thread runs a function on a block chDB hands over, and reads
+// back the Arrow result it would hand chDB. It calls nothing in chDB, so the
+// reader and the writer can be tested on layouts the engine does not produce:
+// slices, absent buffers, dictionaries.
+//
+// Args: (dispatch, columns[], slice?), where slice is { offset, length,
+// childOffsets[] } for the struct array and its children. Returns { error }, or
+// { format, length, nullCount, buffers, released }, a buffer null where the
+// array has none.
+Napi::Value RunScalarDispatchForTestWrapper(const Napi::CallbackInfo & info) {
+  Napi::Env env = info.Env();
+  if (info.Length() < 2 || !info[0].IsFunction() || !info[1].IsArray()) {
+    Napi::TypeError::New(env, "Usage: dispatch, columns[], [slice]").ThrowAsJavaScriptException();
+    return env.Undefined();
+  }
+  std::unique_ptr<LiveArrowTable> live = makeLiveArrowTable(env, info[1].As<Napi::Array>());
+  if (!live) return env.Undefined();
+  if (info.Length() > 2 && info[2].IsObject()) {
+    Napi::Object slice = info[2].As<Napi::Object>();
+    Napi::Value offset = slice.Get("offset"), length = slice.Get("length"), children = slice.Get("childOffsets");
+    if (offset.IsNumber()) live->rootArray.offset = offset.As<Napi::Number>().Int64Value();
+    if (length.IsNumber()) live->rootArray.length = length.As<Napi::Number>().Int64Value();
+    if (children.IsArray()) {
+      Napi::Array offsets = children.As<Napi::Array>();
+      for (uint32_t i = 0; i < offsets.Length() && i < live->childArrays.size(); ++i)
+        live->childArrays[i].offset = offsets.Get(i).As<Napi::Number>().Int64Value();
+    }
+  }
+  ScalarFunction function{"test", nullptr, Napi::Persistent(info[0].As<Napi::Function>())};
+  std::string error;
+  std::unique_ptr<ScalarResult> result = runScalarCall(env, function,
+      reinterpret_cast<chdb_arrow_schema>(&live->rootSchema), reinterpret_cast<chdb_arrow_array>(&live->rootArray), error);
+  Napi::Object out = Napi::Object::New(env);
+  if (!result) {
+    out.Set("error", error);
+    return out;
+  }
+  AbiSchema schema{};
+  AbiArray array{};
+  ScalarCall call(&function, nullptr, nullptr, reinterpret_cast<chdb_arrow_schema>(&schema),
+                  reinterpret_cast<chdb_arrow_array>(&array));
+  commitScalarResult(std::move(result), call);
+  const auto * owned = static_cast<const ScalarResult *>(array.private_data);
+  const size_t sizes[3] = {owned->validity.size(), owned->values.size(), owned->data.size()};
+  Napi::Array buffers = Napi::Array::New(env, static_cast<size_t>(array.n_buffers));
+  for (int64_t i = 0; i < array.n_buffers; ++i) {
+    const auto * bytes = static_cast<const uint8_t *>(array.buffers[i]);
+    buffers.Set(static_cast<uint32_t>(i), bytes ? Napi::Value(Napi::Buffer<uint8_t>::Copy(env, bytes, sizes[i])) : env.Null());
+  }
+  out.Set("format", schema.format);
+  out.Set("length", Napi::Number::New(env, static_cast<double>(array.length)));
+  out.Set("nullCount", Napi::Number::New(env, static_cast<double>(array.null_count)));
+  out.Set("buffers", buffers);
+  array.release(&array);
+  schema.release(&schema);
+  out.Set("released", Napi::Boolean::New(env, !array.release && !array.private_data && !schema.release));
+  return out;
+}
+
 //===--------------------------------------------------------------------===//
 // Durable V1 engine ABI: chdb_version, chdb_backup_database_n,
 // chdb_restore_database_n, chdb_classify_query_n.
@@ -4162,6 +4223,7 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
   exports.Set("DropScalarFunction", Napi::Function::New(env, outsideScalarFunction<DropScalarFunctionWrapper>));
   exports.Set("ScalarFunctionsAvailable", Napi::Function::New(env, ScalarFunctionsAvailableWrapper));
   exports.Set("ScalarFunctionStats", Napi::Function::New(env, ScalarFunctionStatsWrapper));
+  exports.Set("RunScalarDispatchForTest", Napi::Function::New(env, RunScalarDispatchForTestWrapper));
 
   // For index.js's process 'exit' hook.
   exports.Set("ExitTeardown", Napi::Function::New(env, ExitTeardownWrapper));

@@ -174,6 +174,45 @@ describe.skipIf(withoutAbi)('scalar functions', () => {
       await expect.poll(() => native.ScalarFunctionStats()).toEqual({ live: before.live + 1, released: before.released + 2 })
     })
 
+    it('counts a function from registration to release, and nothing for what fails', () => {
+      const before = native.ScalarFunctionStats()
+      const definition = { name: 'js_counted', parameterTypes: ['Int64'], returnType: 'Int64', rowFunction: (x: bigint) => x }
+      register(definition)
+      // A registration chDB refuses, or a drop of a name nobody registered, keeps and releases nothing.
+      expect(() => registerScalarFunction(definition)).toThrow(/is already registered/)
+      expect(() => dropScalarFunction('js_never_registered')).toThrow(/is not registered/)
+      expect(native.ScalarFunctionStats()).toEqual({ live: before.live + 1, released: before.released })
+      // Registered again, the name is a new function, and the dropped one is released.
+      dropScalarFunction('js_counted')
+      register({ ...definition, rowFunction: (x: bigint) => x + 1n })
+      expect(csv('SELECT js_counted(1)')).toBe('2')
+      expect(native.ScalarFunctionStats()).toEqual({ live: before.live + 1, released: before.released + 1 })
+    })
+
+    // --expose-gc comes from vitest.config.ts.
+    it.skipIf(typeof global.gc !== 'function')('lets go of the JS function once it is dropped', async () => {
+      // Registered from a helper, so that nothing but the registration holds it.
+      const registerCollectable = () => {
+        const rowFunction = (x: bigint) => x
+        register({ name: 'js_collectable', parameterTypes: ['Int64'], returnType: 'Int64', rowFunction })
+        expect(csv('SELECT js_collectable(3)')).toBe('3')
+        return new WeakRef(rowFunction)
+      }
+      // A deref() keeps its target until the job ends, so collect in a job that has not called it yet.
+      const collected = async (ref: WeakRef<object>, attempts: number) => {
+        for (let i = 0; i < attempts; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 10))
+          global.gc!()
+          if (ref.deref() === undefined) return true
+        }
+        return false
+      }
+      const ref = registerCollectable()
+      expect(await collected(ref, 3)).toBe(false)
+      dropScalarFunction('js_collectable')
+      expect(await collected(ref, 50)).toBe(true)
+    })
+
     it('registers through a Session, process-wide, and outlives it', () => {
       const session = new Session()
       try {
@@ -204,6 +243,29 @@ describe.skipIf(withoutAbi)('scalar functions', () => {
         }))).toMatchObject({ code: 'CHDB_ABI', message: expect.stringContaining('v26.11.2-rc.3 or later') })
         expect(thrown(() => dropScalarFunction('js_abi'))).toMatchObject({ code: 'CHDB_ABI' })
       } finally { native.ScalarFunctionsAvailable = original }
+    })
+
+    it('reports CHDB_ABI for an addon from before scalar functions', () => {
+      // What an installed @chdb/lib-* package built before this API exports.
+      const addon = native as unknown as Record<string, unknown>
+      const original = addon.RegisterScalarFunction
+      addon.RegisterScalarFunction = undefined
+      try {
+        expect(thrown(() => registerScalarFunction({
+          name: 'js_old_addon', parameterTypes: [], returnType: 'Int64', rowFunction: () => 1n,
+        }))).toMatchObject({
+          code: 'CHDB_ABI',
+          message: 'This native addon predates scalar functions; install a @chdb/lib-* package built with them',
+        })
+      } finally { addon.RegisterScalarFunction = original }
+    })
+
+    it('checks the name dropScalarFunction takes before reaching the addon', () => {
+      for (const name of [5, '', 'a\0b', undefined]) {
+        const error = thrown(() => dropScalarFunction(name as string))
+        expect(error).toBeInstanceOf(TypeError)
+        expect(error.message).toBe('dropScalarFunction takes the name of a scalar function')
+      }
     })
   })
 
@@ -318,6 +380,57 @@ describe.skipIf(withoutAbi)('scalar functions', () => {
       }
     })
 
+    // What one call returning `value` as `returnType` comes out as, or its error.
+    const handBack = (returnType: string, value: unknown) => {
+      const name = register({ name: 'js_hand_back', parameterTypes: [], returnType, rowFunction: () => value })
+      try {
+        return csv(`SELECT ${name}()`)
+      } catch (e) {
+        return (e as Error).message
+      } finally {
+        dropScalarFunction(name)
+      }
+    }
+
+    it('narrows a number to an 8- to 32-bit type only where it fits exactly', () => {
+      for (const [returnType, value, expected] of [
+        ['Int32', 2147483647, '2147483647'], ['Int32', -2147483648, '-2147483648'], ['UInt8', 255, '255'], ['Int8', -0, '0'],
+        // A float type takes what it gets, and precision lost on the way is no error.
+        ['Float32', NaN, 'nan'], ['Float64', -Infinity, '-inf'], ['Float32', 3.4e39, 'inf'],
+      ] as const) {
+        expect(handBack(returnType, value), `${returnType} from ${value}`).toBe(expected)
+      }
+      for (const [returnType, value] of [
+        ['Int32', 2147483648], ['Int32', -2147483649], ['UInt32', -1], ['UInt32', 4294967296], ['UInt8', 256], ['Int16', 32767.5],
+      ] as const) {
+        expect(handBack(returnType, value), `${returnType} from ${value}`).toContain(`cannot be safely converted into type ${returnType}`)
+      }
+      for (const value of [NaN, Infinity]) {
+        expect(handBack('Int32', value)).toContain('Unexpected inf or nan to integer conversion')
+      }
+    })
+
+    it('truncates and clamps dates and times as CAST does, but fails a DateTime64 that cannot hold one', () => {
+      for (const [returnType, iso, expected] of [
+        // Digits a type cannot hold are dropped, toward 1970 for an earlier time.
+        ["DateTime64(1, 'UTC')", '2024-01-02T03:04:05.678Z', '"2024-01-02 03:04:05.6"'],
+        ["DateTime64(0, 'UTC')", '2024-01-02T03:04:05.678Z', '"2024-01-02 03:04:05"'],
+        ["DateTime64(0, 'UTC')", '1969-12-31T23:59:59.999Z', '"1970-01-01 00:00:00"'],
+        ['Date', '2024-02-29T23:59:59.999Z', '"2024-02-29"'],
+        // Date and DateTime clamp to their ranges.
+        ['Date', '1960-01-01T00:00:00Z', '"1970-01-01"'],
+        ['Date', '2200-01-01T00:00:00Z', '"2149-06-06"'],
+        ["DateTime('UTC')", '1960-01-01T00:00:00Z', '"1970-01-01 00:00:00"'],
+        ["DateTime('UTC')", '2200-01-01T00:00:00Z', '"2106-02-07 06:28:15"'],
+      ] as const) {
+        expect(handBack(returnType, new Date(iso)), `${returnType} from ${iso}`).toBe(expected)
+      }
+      // Nanoseconds in 64 bits reach from 1677 to 2262 only.
+      for (const iso of ['1677-09-20T00:00:00Z', '2262-04-12T00:00:00Z']) {
+        expect(handBack("DateTime64(9, 'UTC')", new Date(iso)), iso).toContain('cannot be safely converted into type DateTime64')
+      }
+    })
+
     it('takes any number of arguments, including none', () => {
       register({
         name: 'js_five', parameterTypes: ['Int32', 'Int32', 'Int32', 'Int32', 'Int32'], returnType: 'Int32',
@@ -364,6 +477,26 @@ describe.skipIf(withoutAbi)('scalar functions', () => {
       register({ name: 'js_next', parameterTypes: [], returnType: 'Int64', rowFunction: next })
       register({ name: 'js_next_volatile', parameterTypes: [], returnType: 'Int64', volatile: true, rowFunction: next })
       expect(csv('SELECT count(DISTINCT js_next()), count(DISTINCT js_next_volatile()) FROM numbers(5)')).toBe('1,5')
+    })
+
+    it('applies all three options at once, and passes bytes through both ways', () => {
+      let calls = 0
+      register({
+        name: 'js_all_options', parameterTypes: ['String'], returnType: 'String',
+        volatile: true, specialHandling: true, binaryStrings: true,
+        rowFunction: (s: Uint8Array | null) => `${s === null ? 'null' : `${s.constructor.name}:${Buffer.from(s).toString('hex')}`}#${++calls}`,
+      })
+      // Volatile: a constant argument is still evaluated for every row.
+      expect(csv("SELECT count(DISTINCT js_all_options('ab')) FROM numbers(5)")).toBe('5')
+      // Special NULL handling: a NULL reaches the function and the type stays as declared;
+      // binary strings: bytes that are not UTF-8 arrive as a Buffer.
+      expect(lines("SELECT js_all_options(if(number = 1, NULL, unhex('FF00'))) AS v, toTypeName(v) FROM numbers(2)")
+        .map((row) => row.replace(/#\d+/, ''))).toEqual(['"Buffer:ff00","String"', '"null","String"'])
+      register({
+        name: 'js_bytes_back', parameterTypes: ['String'], returnType: 'String', binaryStrings: true,
+        rowFunction: (s: Uint8Array) => s,
+      })
+      expect(csv("SELECT hex(js_bytes_back(unhex('FF00C3'))), length(js_bytes_back(unhex('FF00C3')))")).toBe('"FF00C3",3')
     })
   })
 
@@ -419,6 +552,37 @@ describe.skipIf(withoutAbi)('scalar functions', () => {
           .toContain('chDB cannot be called from inside a scalar function')
         dropScalarFunction(name)
       }
+    })
+
+    it('refuses every other entry point too, as an error the function can catch', () => {
+      const session = new Session()
+      try {
+        const attempts: Record<string, () => unknown> = {
+          'Session.query': () => session.query('SELECT 1'),
+          'Session.queryBind': () => session.queryBind('SELECT {x:UInt8}', { x: 1 }),
+          queryBind: () => queryBind('SELECT {x:UInt8}', { x: 1 }),
+          'Session.queryStream': () => session.queryStream('SELECT 1'),
+          'Session.insert': () => session.insert({ table: 'never_written', values: [{ x: 1 }] }),
+          'new Session': () => new Session(),
+        }
+        const caught: Record<string, string> = {}
+        register({
+          name: 'js_catches', parameterTypes: ['UInt8'], returnType: 'UInt8',
+          batchFunction: ([xs]) => {
+            for (const [what, attempt] of Object.entries(attempts)) {
+              try { attempt(); caught[what] = 'not refused' } catch (e) { caught[what] = (e as Error).message }
+            }
+            return xs!
+          },
+        })
+        // The function went on after catching, so the query succeeds.
+        expect(session.query('SELECT js_catches(toUInt8(7))', 'CSV').trim()).toBe('7')
+        expect(Object.keys(caught)).toEqual(Object.keys(attempts))
+        for (const [what, message] of Object.entries(caught)) {
+          expect(message, what).toContain('chDB cannot be called from inside a scalar function')
+        }
+        expect(session.query('SELECT 1', 'CSV').trim()).toBe('1')
+      } finally { session.close() }
     })
   })
 

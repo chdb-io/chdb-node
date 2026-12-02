@@ -221,11 +221,14 @@ that pad it to N bytes.
 
 A `Date` holds milliseconds: a `DateTime64` argument loses any digits beyond
 them (rounded down), and a `DateTime` result, or a `DateTime64` one with fewer
-than three digits, drops the milliseconds it cannot hold. A date or time
-outside the return type's range is clamped, as `CAST` clamps it. A thrown
-error fails the query with the error's message, as a `ChdbQueryError` with
-ClickHouse code 754, and so does a result of the wrong type, `null` for a type
-that is not `Nullable`, or a `Promise`: a function runs synchronously.
+than three digits, drops the milliseconds it cannot hold, toward 1970 for an
+earlier time. Within the years 1 to 9999, a `Date` or `DateTime` result outside
+the type's range is clamped to it, as `CAST` clamps it, while a `DateTime64`
+result outside its range fails the query, such as one before 1677 or after
+2262 for `DateTime64(9)`. A thrown error fails the query with the error's
+message, as a `ChdbQueryError` with ClickHouse code 754, and so does a result
+of the wrong type, `null` for a type that is not `Nullable`, or a `Promise`: a
+function runs synchronously.
 
 The options:
 
