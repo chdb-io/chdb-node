@@ -236,7 +236,10 @@ export interface ChdbQueryStream extends AsyncIterable<StreamChunk> {
   rows<T = unknown>(): AsyncIterableIterator<T>;
   /** Node Readable (object mode) over rows. */
   toReadable(): import('stream').Readable;
-  /** Cancel the stream and release resources. */
+  /**
+   * Cancel the stream and release resources. Throws inside a scalar function,
+   * which cannot use chdb, and the stream stays open.
+   */
   cancel(): void;
 }
 
@@ -245,6 +248,7 @@ export interface ChdbArrowReader extends AsyncIterable<unknown> {
   readonly closed: boolean;
   /** Available after the first fetch, including for an empty result. */
   readonly schema: unknown | null;
+  /** Cancel the reader. Throws inside a scalar function, and the reader stays open. */
   cancel(): void;
 }
 
@@ -309,6 +313,9 @@ export interface ScalarFunctionDefinition {
  * mapping, a `ChdbQueryError` when chDB refuses it (a taken name, an invalid
  * type), and `CHDB_ABI` when the loaded libchdb predates chdb-core
  * v26.11.2-rc.3.
+ *
+ * The function's own JS cannot use chdb: queries, `close()` and `cancel()`
+ * throw there, and leave what they would have closed open.
  */
 export function registerScalarFunction(definition: ScalarFunctionDefinition): void;
 
@@ -481,7 +488,8 @@ export class Session {
 
   /**
    * Closes the session: releases the native connection and, for a temporary
-   * session, removes the temporary directory. Idempotent and never throws.
+   * session, removes the temporary directory. Idempotent. It throws only inside
+   * a scalar function, which cannot use chdb, and the session then stays open.
    */
   close(): void;
 

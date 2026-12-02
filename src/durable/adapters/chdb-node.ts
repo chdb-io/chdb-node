@@ -54,6 +54,8 @@ import { DurableEngineError } from '../errors'
  */
 export interface ChdbDurableNative {
   EngineVersion(): string
+  /** Throws from inside a scalar function. Addons from before those lack it. */
+  AssertOutsideScalarFunction?(): void
   CreateConnection(path: string, settings?: readonly string[]): unknown
   CloseConnection(connection: unknown): void
   QueryAsyncConnection(
@@ -395,6 +397,10 @@ export class ChdbNodeEngine implements EngineAdapter {
    * reaches zero before `CloseConnection` is called.
    */
   async close(): Promise<void> {
+    // From inside a scalar function the addon refuses CloseConnection, and the
+    // engine would be left closed with its connection open. Refused before
+    // anything is marked instead, it can be closed once the function returns.
+    this.native.AssertOutsideScalarFunction?.()
     // Set synchronously, so an operation starting between this call and the
     // first `await` is refused rather than queued behind a closing engine.
     this.closed = true

@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { spawnSync } from 'node:child_process'
-import type { Table } from 'apache-arrow'
+import { Int32, Table, vectorFromArray } from 'apache-arrow'
 import {
   Session, query, queryBind, queryAsync, queryBindAsync, drainPending,
-  registerScalarFunction, dropScalarFunction,
+  registerScalarFunction, dropScalarFunction, registerArrowSource, registerArrowReader,
 } from '../../index.js'
 import type { ScalarFunctionDefinition } from '../../index.js'
+import { createChdbConnection } from '../../src/connection'
 import { compareEngineVersions } from '../../src/durable/version'
 
 const native = require('../../build/Release/chdb_node.node') as {
@@ -582,6 +583,137 @@ describe.skipIf(withoutAbi)('scalar functions', () => {
           expect(message, what).toContain('chDB cannot be called from inside a scalar function')
         }
         expect(session.query('SELECT 1', 'CSV').trim()).toBe('1')
+      } finally { session.close() }
+    })
+  })
+
+  describe('closing from inside a function', () => {
+    const refusal = 'chDB cannot be called from inside a scalar function'
+
+    it('refuses Session.close() catchably and leaves the session open', () => {
+      const session = new Session()
+      const caught: unknown[] = []
+      const closeInside = () => {
+        try { session.close() } catch (e) { caught.push(e) }
+      }
+      register({
+        name: 'js_close_row', parameterTypes: ['UInt8'], returnType: 'UInt8',
+        rowFunction: (x: number) => { closeInside(); return x },
+      })
+      register({
+        name: 'js_close_batch', parameterTypes: ['UInt8'], returnType: 'UInt8',
+        batchFunction: ([xs]) => { closeInside(); return xs! },
+      })
+      try {
+        // The queries complete, on the very session their functions try to close.
+        expect(session.query('SELECT sum(js_close_row(toUInt8(number))) FROM numbers(3)', 'CSV').trim()).toBe('3')
+        expect(session.query('SELECT js_close_batch(toUInt8(7))', 'CSV').trim()).toBe('7')
+        // Three rows, then one block.
+        expect(caught).toHaveLength(4)
+        for (const error of caught) expect(error).toMatchObject({ code: 'CHDB_QUERY', message: expect.stringContaining(refusal) })
+        expect(session.open).toBe(true)
+        expect(session.query('SELECT 1', 'CSV').trim()).toBe('1')
+      } finally {
+        session.close()
+      }
+      expect(session.open).toBe(false)
+      // Its connection really is gone: a session can bind another directory.
+      const other = new Session()
+      try {
+        expect(other.query('SELECT 2', 'CSV').trim()).toBe('2')
+      } finally { other.close() }
+    })
+
+    it('refuses cancelling a stream catchably and leaves it to read to the end', async () => {
+      const session = new Session()
+      const arrowSession = new Session(session.path)
+      const runner = new Session(session.path)
+      try {
+        const stream = session.queryStream('SELECT number AS n FROM numbers(3)')
+        const reader = arrowSession.queryArrowStream('SELECT toInt32(number) AS n FROM numbers(3)')
+        const caught: string[] = []
+        register({
+          name: 'js_cancels', parameterTypes: [], returnType: 'UInt8',
+          rowFunction: () => {
+            for (const open of [stream, reader]) {
+              try { open.cancel() } catch (e) { caught.push((e as Error).message) }
+            }
+            return 1
+          },
+        })
+        expect(runner.query('SELECT js_cancels()', 'CSV').trim()).toBe('1')
+        expect(caught).toEqual([expect.stringContaining(refusal), expect.stringContaining(refusal)])
+        expect([stream.closed, reader.closed]).toEqual([false, false])
+        const rows: number[] = []
+        for await (const row of stream.rows<{ n: unknown }>()) rows.push(Number(row.n))
+        let batchRows = 0
+        for await (const batch of reader) batchRows += (batch as { numRows: number }).numRows
+        expect([rows, batchRows, stream.closed, reader.closed]).toEqual([[0, 1, 2], 3, true, true])
+      } finally { runner.close(); arrowSession.close(); session.close() }
+    })
+
+    it('acts on an abort fired inside a function once the function has returned', async () => {
+      const session = new Session()
+      const runner = new Session(session.path)
+      try {
+        const controller = new AbortController()
+        const reader = session.queryArrowStream('SELECT toInt32(number) AS n FROM numbers(3)', { signal: controller.signal })
+        let closedInside: boolean | undefined
+        register({
+          name: 'js_aborts', parameterTypes: [], returnType: 'UInt8',
+          rowFunction: () => { controller.abort(); closedInside = reader.closed; return 1 },
+        })
+        // A listener that threw here would surface as an uncaught exception.
+        expect(runner.query('SELECT js_aborts()', 'CSV').trim()).toBe('1')
+        expect(closedInside).toBe(false)
+        await expect.poll(() => reader.closed).toBe(true)
+      } finally { runner.close(); session.close() }
+    })
+
+    it('refuses closing an Arrow source or reader catchably, and both stay registered', async () => {
+      const session = new Session()
+      const runner = new Session(session.path)
+      try {
+        const table = new Table({ x: vectorFromArray([1, 2, 3], new Int32()) })
+        const source = registerArrowSource(table, { session })
+        const reader = await registerArrowReader([table.batches[0]!], { session })
+        const caught: string[] = []
+        register({
+          name: 'js_closes_sources', parameterTypes: [], returnType: 'UInt8',
+          rowFunction: () => {
+            try { source.close() } catch (e) { caught.push((e as Error).message) }
+            // An async close rejects instead.
+            reader.close().catch((e: Error) => { caught.push(e.message) })
+            return 1
+          },
+        })
+        expect(runner.query('SELECT js_closes_sources()', 'CSV').trim()).toBe('1')
+        await expect.poll(() => caught.length).toBe(2)
+        for (const message of caught) expect(message).toContain(refusal)
+        const sum = (name: string) => session.queryAsync(`SELECT sum(x) FROM arrowstream('${name}')`, { format: 'CSV' })
+        expect((await sum(source.name)).text().trim()).toBe('6')
+        expect((await sum(reader.name)).text().trim()).toBe('6')
+        source.close()
+        await reader.close()
+        await drainPending()
+        await expect(sum(source.name)).rejects.toThrow()
+      } finally { runner.close(); session.close() }
+    })
+
+    it('refuses closing a @clickhouse/client connection, which stays usable', async () => {
+      const session = new Session()
+      const connection = createChdbConnection({ path: session.path })
+      try {
+        let caught: unknown
+        register({
+          name: 'js_closes_connection', parameterTypes: [], returnType: 'UInt8',
+          rowFunction: () => { connection.close().catch((e) => { caught = e }); return 1 },
+        })
+        expect(session.query('SELECT js_closes_connection()', 'CSV').trim()).toBe('1')
+        await expect.poll(() => caught).toMatchObject({ message: expect.stringContaining(refusal) })
+        expect(await connection.ping({ select: true })).toEqual({ success: true })
+        await connection.close()
+        expect((await connection.ping({ select: true })).success).toBe(false)
       } finally { session.close() }
     })
   })

@@ -67,8 +67,8 @@ const rows = await session('./db').selectFrom('events').selectAll().where('ts', 
 - **Streaming**: `Session.queryStream` / fluent `.stream()` are O(chunk) and cancellable
   (`AbortSignal`); `queryAsync` buffers the whole result.
 - **Scalar functions** are process-wide (every connection sees them until dropped) and run
-  on the thread that registered them; a function cannot query chdb itself. Needs chdb-core
-  ≥ v26.11.2-rc.3; see the README section.
+  on the thread that registered them; a function cannot call chdb itself, not even to close
+  a session. Needs chdb-core ≥ v26.11.2-rc.3; see the README section.
 - **Errors** are typed (`.code`, `.clickhouseCode`, `.cause`) — never a silent hang or precision loss.
 - **No SQL injection** with `queryBind`, the `sql` tag, or the fluent builder (values bound server-side).
 

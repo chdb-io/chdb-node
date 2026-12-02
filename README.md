@@ -254,8 +254,12 @@ the query on a helper thread while that thread serves its functions, so it
 does not deadlock, not even behind an async query on the same connection that
 uses them. While the thread is busy with something else, such as a long JS
 loop or `Atomics.wait`, queries that need its functions wait for it. A
-function cannot call chdb itself: that throws, since the query that called it
-is waiting for it.
+function cannot call chdb itself: a query, an insert, `session.close()`, a
+stream's or a reader's `cancel()` and closing an Arrow source all throw
+there, since the query that called it is waiting for it, and leave what they
+would have closed open, to close once the function returns. An `AbortSignal`
+aborted inside a function cancels its Arrow reader once the function has
+returned.
 
 **One registry per process.** Unlike DuckDB's per-connection functions, a
 registered function is visible to every connection and `Session` in the

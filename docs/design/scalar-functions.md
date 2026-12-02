@@ -67,7 +67,11 @@ position:
   just by starting a query, while the close waited for the function.
 - A function's JS cannot call chDB at all: every export that reaches it refuses
   while a function runs, because it would wait for the query that is waiting
-  for the function.
+  for the function. A close or cancel in JS that marks itself done before its
+  native call (`Session.close()`, a stream's or a reader's `cancel()`, closing
+  an Arrow source) asks first, so a refusal leaves it open rather than marked
+  closed over a live connection; an abort fired inside a function cancels its
+  reader once the function has returned.
 - A call never waits for a thread that will not serve it. When a Worker exits,
   its queue fails every waiting call and its functions are dropped; at process
   exit (`'exit'`, then the atexit backstop) the same happens before any

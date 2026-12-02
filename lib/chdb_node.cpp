@@ -3813,6 +3813,14 @@ Napi::Value ScalarFunctionsAvailableWrapper(const Napi::CallbackInfo & info) {
   return Napi::Boolean::New(info.Env(), scalarFunctionAbi().create != nullptr);
 }
 
+// Exported only through outsideScalarFunction, so it throws exactly what any
+// export reaching chDB throws from inside a function. A JS close or cancel that
+// marks itself done before its native call asks this first, so that a refusal
+// leaves it as it was.
+Napi::Value AssertOutsideScalarFunctionWrapper(const Napi::CallbackInfo & info) {
+  return info.Env().Undefined();
+}
+
 Napi::Value ScalarFunctionStatsWrapper(const Napi::CallbackInfo & info) {
   Napi::Object result = Napi::Object::New(info.Env());
   result.Set("live", Napi::Number::New(info.Env(), static_cast<double>(g_scalar_live.load())));
@@ -4222,6 +4230,8 @@ Napi::Object Init(Napi::Env env, Napi::Object exports) {
   exports.Set("RegisterScalarFunction", Napi::Function::New(env, outsideScalarFunction<RegisterScalarFunctionWrapper>));
   exports.Set("DropScalarFunction", Napi::Function::New(env, outsideScalarFunction<DropScalarFunctionWrapper>));
   exports.Set("ScalarFunctionsAvailable", Napi::Function::New(env, ScalarFunctionsAvailableWrapper));
+  exports.Set("AssertOutsideScalarFunction",
+              Napi::Function::New(env, outsideScalarFunction<AssertOutsideScalarFunctionWrapper>));
   exports.Set("ScalarFunctionStats", Napi::Function::New(env, ScalarFunctionStatsWrapper));
   exports.Set("RunScalarDispatchForTest", Napi::Function::New(env, RunScalarDispatchForTestWrapper));
 

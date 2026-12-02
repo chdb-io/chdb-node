@@ -532,8 +532,10 @@ export class ChdbConnection implements Connection<Readable> {
 
   async close(): Promise<void> {
     if (this.#closed) return;
-    this.#closed = true;
+    // Marked closed only once the session is: from inside a scalar function its
+    // close() is refused, and this connection then stays usable.
     this.#session.close();
+    this.#closed = true;
     if (this.#ownsMemoryRef) releaseMemoryDir();
   }
 
