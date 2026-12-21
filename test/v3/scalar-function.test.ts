@@ -411,24 +411,35 @@ describe.skipIf(withoutAbi)('scalar functions', () => {
       }
     })
 
-    it('truncates and clamps dates and times as CAST does, but fails a DateTime64 that cannot hold one', () => {
+    it('truncates dates and times as CAST does, but fails one outside the range of the type', () => {
       for (const [returnType, iso, expected] of [
         // Digits a type cannot hold are dropped, toward 1970 for an earlier time.
         ["DateTime64(1, 'UTC')", '2024-01-02T03:04:05.678Z', '"2024-01-02 03:04:05.6"'],
         ["DateTime64(0, 'UTC')", '2024-01-02T03:04:05.678Z', '"2024-01-02 03:04:05"'],
         ["DateTime64(0, 'UTC')", '1969-12-31T23:59:59.999Z', '"1970-01-01 00:00:00"'],
         ['Date', '2024-02-29T23:59:59.999Z', '"2024-02-29"'],
-        // Date and DateTime clamp to their ranges.
-        ['Date', '1960-01-01T00:00:00Z', '"1970-01-01"'],
-        ['Date', '2200-01-01T00:00:00Z', '"2149-06-06"'],
-        ["DateTime('UTC')", '1960-01-01T00:00:00Z', '"1970-01-01 00:00:00"'],
-        ["DateTime('UTC')", '2200-01-01T00:00:00Z', '"2106-02-07 06:28:15"'],
       ] as const) {
         expect(handBack(returnType, new Date(iso)), `${returnType} from ${iso}`).toBe(expected)
       }
       // Nanoseconds in 64 bits reach from 1677 to 2262 only.
       for (const iso of ['1677-09-20T00:00:00Z', '2262-04-12T00:00:00Z']) {
         expect(handBack("DateTime64(9, 'UTC')", new Date(iso)), iso).toContain('cannot be safely converted into type DateTime64')
+      }
+      // Date and DateTime fail outside their ranges from chdb-core v26.12.0 on,
+      // whose accurate cast checks them. Earlier engines clamp.
+      const rangeChecked = compareEngineVersions(native.EngineVersion(), '26.12.0') >= 0
+      for (const [returnType, iso, clamped] of [
+        ['Date', '1960-01-01T00:00:00Z', '"1970-01-01"'],
+        ['Date', '2200-01-01T00:00:00Z', '"2149-06-06"'],
+        ["DateTime('UTC')", '1960-01-01T00:00:00Z', '"1970-01-01 00:00:00"'],
+        ["DateTime('UTC')", '2200-01-01T00:00:00Z', '"2106-02-07 06:28:15"'],
+      ] as const) {
+        const result = handBack(returnType, new Date(iso))
+        if (rangeChecked) {
+          expect(result, `${returnType} from ${iso}`).toContain(`cannot be safely converted into type ${returnType.split('(')[0]}`)
+        } else {
+          expect(result, `${returnType} from ${iso}`).toBe(clamped)
+        }
       }
     })
 
