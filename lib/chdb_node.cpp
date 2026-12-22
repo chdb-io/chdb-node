@@ -3262,6 +3262,8 @@ static const ScalarFunctionAbi & scalarFunctionAbi() {
     // the process, which can hold another libchdb. The handle stays open:
     // libchdb is never unloaded anyway.
 #ifdef _WIN32
+    // chdb.h declares chdb_connect dllimport on Windows, so this is its address
+    // in libchdb.dll and not that of a jump in the addon.
     HMODULE library = nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                             reinterpret_cast<LPCWSTR>(&chdb_connect), &library)) return found;

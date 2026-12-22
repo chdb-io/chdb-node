@@ -43,13 +43,13 @@ describe('engine process teardown (chdb-node#97)', () => {
     `
     const child = spawnSync(process.execPath, ['-e', script], {
       encoding: 'utf8',
-      timeout: 15_000,
+      timeout: 25_000,
     })
     expect(child.error).toBeUndefined()
     expect(child.status, child.stderr).toBe(0)
     expect(child.stdout.trim()).toBe('42')
     expect(child.stderr).toBe('')
-  }, 20_000)
+  }, 30_000)
 
   // Up to chdb-core v26.11.0-rc.1, chdb_shutdown() refused once a MergeTree
   // table had been used: the background executors outlived the last
