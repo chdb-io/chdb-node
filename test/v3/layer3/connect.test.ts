@@ -128,6 +128,10 @@ describe('connect — location source mapping', () => {
       parameters: { p0: '/data/x.csv', p1: 'CSV' },
     })
   })
+
+  it.runIf(process.platform === 'win32')('file:///C:/… → a path that starts with the drive letter', () => {
+    expect(table({ url: 'file:///C:/data/x%20y.csv' }).parameters).toEqual({ p0: 'C:/data/x y.csv' })
+  })
 })
 
 describe('connect — input validation', () => {
