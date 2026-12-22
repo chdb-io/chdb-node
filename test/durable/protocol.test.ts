@@ -617,7 +617,7 @@ describe('local backend conditional operations', () => {
     const out = await be.replaceIfMatch('head.json', Buffer.from('{"ours":true}'), read.etag)
     expect(out.status).toBe('replaced')
 
-    // A plain-file reader still sees the current head through the symlink.
+    // A plain-file reader still sees the current head through the link.
     expect(await readFile(join(objDir, 'head.json'), 'utf8')).toBe('{"ours":true}')
     const stale = await be.replaceIfMatch('head.json', Buffer.from('{"no":true}'), read.etag)
     expect(stale.status).toBe('not-replaced')
@@ -697,6 +697,23 @@ describe('local backend conditional operations', () => {
     expect((await be.getBytesWithEtag('head.json'))!.etag).toBe('v2')
   })
 
+  it('loses no update of racing writers and leaves the pointer at the last one', async () => {
+    const be = await backend()
+    await be.putBytesIfAbsent('head.json', Buffer.from('{"n":0}'))
+    const write = async (writer: number) => {
+      for (let done = 0; done < 5; ) {
+        const head = (await be.getBytesWithEtag('head.json'))!
+        const n = JSON.parse(Buffer.from(head.bytes).toString()).n + 1
+        const r = await be.replaceIfMatch('head.json', Buffer.from(JSON.stringify({ n, writer })), head.etag)
+        if (r.status === 'replaced') done++
+      }
+    }
+    await Promise.all([write(1), write(2), write(3), write(4)])
+    const last = (await be.getBytesWithEtag('head.json'))!
+    expect(last.etag).toBe('v20')
+    expect(JSON.parse(Buffer.from(last.bytes).toString()).n).toBe(20)
+    expect(await readFile(join(be.root, 'head.json'))).toEqual(Buffer.from(last.bytes))
+  })
 
   it('publishes a staged file with its contents flushed, on every path', async () => {
     // The barriers live in the publish primitive, so a caller cannot reach
@@ -737,7 +754,8 @@ describe('local backend conditional operations', () => {
     expect(Buffer.from((await be.getBytes('checkpoints/1-2-bbbbbbbb.tar.gz'))!).toString()).toBe('second')
   })
 
-  it('surfaces an unreadable version chain instead of serving a stale version', async () => {
+  // chmod cannot make a directory unreadable on Windows.
+  it.skipIf(process.platform === 'win32')('surfaces an unreadable version chain instead of serving a stale version', async () => {
     // The probe's answer decides which version is current. Treating an I/O or
     // permission failure as "absent" would hand back the version below it and
     // run every later operation against a state that is not the object's.

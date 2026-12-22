@@ -414,6 +414,10 @@ The ETag is the version number. Replacing against `v7` means creating
 `rename`. Immutable objects use the same `link(2)` primitive for
 create-if-absent.
 
+On Windows a symlink needs administrator rights or Developer Mode, so `head.json`
+is a second hard link to the current version file there, and the highest version
+in the chain is the current one.
+
 A fixture written by another binding has a plain `head.json`, which reads fine
 (the ETag is then a content digest) and is adopted into the chain on the first
 replace. A plain-file reader continues to see a correct `head.json` through the
