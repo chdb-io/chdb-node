@@ -7,7 +7,6 @@
         "<!@(node -p \"require('node-addon-api').include\")",
         "."
       ],
-      "libraries": [ "<(module_root_dir)/libchdb.so" ],
       "cflags!": [ "-fno-exceptions" ],
       "cflags_cc!": [ "-fno-exceptions" ],
       # A Worker being terminated cannot throw: napi_throw fails, and without
@@ -15,6 +14,25 @@
       # terminated Worker reaches whenever a synchronous call it was in fails.
       "defines": [ "NAPI_DISABLE_CPP_EXCEPTIONS", "NODE_API_SWALLOW_UNTHROWABLE_EXCEPTIONS" ],
       "conditions": [
+        ["OS!='win'", {
+          "libraries": [ "<(module_root_dir)/libchdb.so" ]
+        }, {
+          "libraries": [ "<(module_root_dir)/chdb.lib" ],
+          # Exceptions stay on, as on Linux and macOS (see below); Node's own
+          # settings turn them off in both of these places.
+          "defines!": [ "_HAS_EXCEPTIONS=0" ],
+          "msvs_settings": {
+            "VCCLCompilerTool": {
+              "ExceptionHandling": 1,
+              "AdditionalOptions": [ "/utf-8" ]
+            }
+          },
+          # Windows looks for libchdb.dll in the directory of the addon.
+          "copies": [{
+            "destination": "<(PRODUCT_DIR)",
+            "files": [ "<(module_root_dir)/libchdb.dll" ]
+          }]
+        }],
         ["OS=='linux'", {
           # Carry the C++ runtime inside the addon. Linked dynamically it demands
           # whatever libstdc++ the build machine had — GCC 13 emits

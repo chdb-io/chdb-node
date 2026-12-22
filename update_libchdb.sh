@@ -1,9 +1,9 @@
 #!/bin/bash
 
 # This script will download the latest libchdb release from GitHub and extract
-# the libchdb.so file to the current directory. This script is intended to be
-# used by the build process to ensure that the latest version of libchdb is
-# used.
+# the libchdb.so file (on Windows, from Git Bash: libchdb.dll and chdb.lib) to
+# the current directory. This script is intended to be used by the build process
+# to ensure that the latest version of libchdb is used.
 
 # Change directory to the script's directory
 cd "$(dirname "$0")"
@@ -61,6 +61,7 @@ LATEST_RELEASE="${CHDB_ENGINE_VERSION:-$CHDB_ENGINE_PIN}"
 LIBCHDB_NPM_VERSION=26.11.2-rc.3.1
 
 # Download the correct version based on the platform
+LIBRARY=libchdb.so
 case "$(uname -s)" in
     Linux)
         if [[ $(uname -m) == "aarch64" ]]; then
@@ -75,6 +76,10 @@ case "$(uname -s)" in
         else
             PLATFORM="macos-x86_64-libchdb.tar.gz"
         fi
+        ;;
+    MINGW*|MSYS*|CYGWIN*)
+        PLATFORM="windows-x86_64-libchdb.tar.gz"
+        LIBRARY=libchdb.dll
         ;;
     *)
         echo "Unsupported platform"
@@ -103,8 +108,8 @@ fi
 # Untar the file
 tar -xzf libchdb.tar.gz
 
-# Set execute permission for libchdb.so
-chmod +x libchdb.so
+# Set execute permission for the library
+chmod +x "$LIBRARY"
 
 # Clean up
 rm -f libchdb.tar.gz
