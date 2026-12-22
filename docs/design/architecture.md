@@ -186,6 +186,7 @@ The first prebuilt platforms are:
 - Linux arm64 glibc
 - macOS x64
 - macOS arm64
+- Windows x64
 
 The main package should stay thin:
 
@@ -194,7 +195,7 @@ The main package should stay thin:
 - no local compile on install
 - platform binaries resolved through optional `@chdb/lib-*` dependencies
 
-Windows and musl are out of scope until there is clear demand.
+Windows on arm64 and musl are out of scope until there is clear demand.
 
 ## Review Model
 
