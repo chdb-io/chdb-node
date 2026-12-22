@@ -37,6 +37,7 @@ jobs:
           - { os: ubuntu-24.04-arm, plat: linux-arm64-gnu }
           - { os: macos-15, plat: darwin-arm64 }
           - { os: macos-15-intel, plat: darwin-x64 }
+          - { os: windows-2025, plat: win32-x64 }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -50,8 +51,19 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y patchelf binutils
       - run: npm install --ignore-scripts
+      - name: Use a node-gyp that knows Visual Studio 2026
+        # The Windows runner has no other version, and node-gyp knows it from
+        # 12.1.0 on. That one does not run on Node 18, which the test workflow
+        # still builds on, so package.json keeps the older one.
+        if: runner.os == 'Windows'
+        shell: bash
+        run: npm install --no-save --ignore-scripts node-gyp@12.4.0
+      # These say `shell: bash` for Windows. Its default is PowerShell, where the
+      # `bash` in an npm script can be the WSL one instead of Git Bash.
       - run: npm run libchdb
+        shell: bash
       - run: npm run build
+        shell: bash
       - name: Re-link the addon against an old glibc so it loads off the runner
         # The runner's GCC and glibc decide which symbol versions end up in the
         # binary, and this one is newer than most machines that will install it:
@@ -81,12 +93,15 @@ jobs:
         run: node scripts/check-version-scheme.mjs
 
       - name: Derive subpackage version from update_libchdb.sh
+        shell: bash
         run: |
           echo "CHDB_LIB_VERSION=$(grep -E '^LIBCHDB_NPM_VERSION=' update_libchdb.sh | cut -d= -f2)" >> "$GITHUB_ENV"
       - name: Build subpackage
+        shell: bash
         run: npm run build:platform
       - name: Publish subpackage (idempotent — skip or tolerate already-published)
         working-directory: npm/@chdb/lib-${{ matrix.plat }}
+        shell: bash
         run: |
           NAME=$(node -p "require('./package.json').name")
           VER=$(node -p "require('./package.json').version")
@@ -137,7 +152,7 @@ jobs:
             echo "$out"
             # Same reasoning as the skip above: the version is on the registry and
             # this publish applied no tag to it, so the tag still has to be set.
-            echo "$out" | grep -qiE "cannot publish over|previously published|EPUBLISHCONFLICT|403" \
+            grep -qiE "cannot publish over|previously published|EPUBLISHCONFLICT|403" <<< "$out" \
               && echo "$NAME@$VER already on the registry (publish conflict); treating as success." \
               && reconcile_dist_tag \
               || exit 1
@@ -192,7 +207,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, macos-15-intel]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2025]
         node: ["18", "20", "22"]
     runs-on: ${{ matrix.os }}
     steps:
@@ -204,7 +219,9 @@ jobs:
         shell: bash
         run: |
           VER="${GITHUB_REF_NAME#v}"
-          work="$(mktemp -d)"
+          # Not in /tmp: on Windows that path has a short 8.3 name in it, which
+          # not every tool takes for the same directory as the long one.
+          work="$(mktemp -d "$RUNNER_TEMP/verify.XXXXXX")"
           cp -R "$GITHUB_WORKSPACE/test/pack" "$work/test"
           cp "$GITHUB_WORKSPACE/scripts/smoke-arrow-e2e.mjs" "$work/smoke-arrow-e2e.mjs"
           cd "$work"
@@ -222,13 +239,13 @@ jobs:
           node smoke-arrow-e2e.mjs
 
   verify-old-distro:
-    # Every leg of `verify` runs on a GitHub runner image, and all four of them
+    # Every leg of `verify` runs on a GitHub runner image, and the Linux ones
     # carry a glibc and libstdc++ newer than what users have — which is why an
     # addon needing GLIBCXX_3.4.32 passed the whole matrix and then failed on
     # `docker run node:22 npm i chdb`. This job is the counterexample: Debian
     # bookworm, the base of the node:22 / node:20 / node:lts images, is the
     # oldest runtime in common use, so if the published binary loads here the
-    # symbol floor is genuinely low. Two Linux legs against twelve — the
+    # symbol floor is genuinely low. Two Linux legs against fifteen — the
     # cheapest kind of leg there is, and they run alongside the rest.
     needs: main
     strategy:

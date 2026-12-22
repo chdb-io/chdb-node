@@ -8,7 +8,7 @@ on:
     branches: ["main"]
     paths-ignore: ["**/*.md"]
 
-# update_libchdb.sh pins a published chdb-core libchdb across all four target
+# update_libchdb.sh pins a published chdb-core libchdb across all five target
 # platforms, so the full v2 + v3 suite is expected green here. The pin is
 # currently the v26.11.2-rc.3 release candidate, the first engine to export the
 # scalar function ABI. v26.7.3 was the first stable release to export the
@@ -181,6 +181,81 @@ jobs:
       - name: Test (v2 mocha + v3 vitest)
         run: npm run test:all
 
+  # The test, durable and durable-node jobs on Windows. The two durable suites
+  # run on one Node version only, as they do elsewhere.
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        # Git Bash. From PowerShell, `bash` in an npm script can be the WSL one.
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [18.x, 20.x, 22.x]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+          cache: npm
+      - name: Install JS deps (no compile-on-install)
+        run: npm install --ignore-scripts
+      - name: Use a node-gyp that knows Visual Studio 2026
+        # The runner has no other version, and node-gyp knows it from 12.1.0 on.
+        # That one does not run on Node 18, so the addon, which is the same for
+        # every Node version, is built on Node 22 before switching to the version
+        # to test.
+        run: npm install --no-save --ignore-scripts node-gyp@12.4.0
+      # Temporary: libchdb.dll from chdb-io/chdb-core#CORE_PR, until a chdb-core release has
+      # windows-x86_64-libchdb.tar.gz and the engine pin moves to it. Then this step is
+      # `npm run libchdb`, as in the other jobs.
+      - name: Download libchdb.dll from chdb-core's CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          id=$(gh api "repos/chdb-io/chdb-core/actions/artifacts?name=chdb-windows-x86_64-libchdb&per_page=100" \
+            --jq '[.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == "windows-libchdb")][0].id')
+          gh api "repos/chdb-io/chdb-core/actions/artifacts/$id/zip" > artifact.zip
+          unzip -o artifact.zip && rm artifact.zip
+          tar -xzf windows-x86_64-libchdb.tar.gz && rm windows-x86_64-libchdb.tar.gz
+      - name: Build (addon + dist)
+        run: npm run build
+      - name: Exercise the freshly built addon (not the published prebuilt)
+        run: rm -rf node_modules/@chdb/lib-*
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+      - name: Test (v2 mocha + v3 vitest)
+        run: npm run test:all
+      - name: Durable protocol, state machine and fault matrix
+        if: matrix.node-version == '22.x'
+        run: npm run test:durable
+      - name: Durable over the addon
+        if: matrix.node-version == '22.x'
+        run: npm run test:durable:node
+      - name: Pack main + platform subpackage
+        # With the version main pins, for the reason given in the cleanroom job.
+        if: matrix.node-version == '22.x'
+        run: |
+          CHDB_LIB_VERSION="$(grep -E '^LIBCHDB_NPM_VERSION=' update_libchdb.sh | cut -d= -f2)"
+          export CHDB_LIB_VERSION
+          npm run build:platform
+          mkdir packed
+          npm pack --silent --pack-destination packed
+          npm pack --silent --pack-destination packed ./npm/@chdb/lib-win32-x64
+      - uses: actions/upload-artifact@v4
+        if: matrix.node-version == '22.x'
+        with:
+          name: windows-packages
+          path: packed/*.tgz
+          compression-level: 0
+          retention-days: 1
+
   # The addon finds the scalar function ABI (chdb-core v26.11.2-rc.3) at run time
   # and mirrors its options struct, so the same source still builds against an
   # older chdb.h and runs against an older libchdb. This builds it against the
@@ -338,3 +413,32 @@ jobs:
         run: |
           docker run --rm -v /tmp/cleanroom:/w -w /w node:22-bookworm node smoke-e2e.mjs
           docker run --rm -v /tmp/cleanroom:/w -w /w node:22-bookworm node smoke-arrow-e2e.mjs
+
+  cleanroom-windows:
+    # The cleanroom job for Windows. It gets the packages from the windows job
+    # and never has a build tree, so libchdb.dll can only be found where it has to
+    # be: beside the addon in the installed subpackage.
+    needs: windows
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-packages
+          path: packed
+      - name: Install into a clean project and run e2e
+        run: |
+          mkdir "$RUNNER_TEMP/cleanroom"
+          cp scripts/smoke-e2e.mjs scripts/smoke-arrow-e2e.mjs packed/*.tgz "$RUNNER_TEMP/cleanroom"
+          cd "$RUNNER_TEMP/cleanroom"
+          npm init -y >/dev/null
+          npm install --no-save ./*.tgz apache-arrow@21.1.0
+          node smoke-e2e.mjs
+          node smoke-arrow-e2e.mjs
