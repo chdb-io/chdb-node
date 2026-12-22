@@ -20,6 +20,7 @@ import { resolveLibchdb, tryResolveLibchdb } from '../../src/libchdb/index'
 
 const DIST = resolve(__dirname, '..', '..', 'dist')
 const built = existsSync(join(DIST, 'durable', 'index.js'))
+const WINDOWS = process.platform === 'win32'
 
 function runNode(source: string): string {
   return execFileSync(process.execPath, ['-e', source], {
@@ -209,14 +210,14 @@ describe('libchdb resolution', () => {
 
   it('searches a directory given by CHDB_LIBCHDB_DIR', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'libchdb-'))
-    await writeFile(join(dir, 'libchdb.dylib'), 'x')
+    await writeFile(join(dir, WINDOWS ? 'libchdb.dll' : 'libchdb.dylib'), 'x')
     expect(resolveLibchdb({ env: { CHDB_LIBCHDB_DIR: dir } }).source).toBe('env-dir')
   })
 
   it('searches caller-supplied directories before the built-in candidates', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'libchdb-'))
     await mkdir(join(dir, 'nested'))
-    await writeFile(join(dir, 'nested', 'libchdb.so'), 'x')
+    await writeFile(join(dir, 'nested', WINDOWS ? 'libchdb.dll' : 'libchdb.so'), 'x')
     const found = resolveLibchdb({ env: {}, extraDirs: [join(dir, 'nested')] })
     expect(found.source).toBe('extra-dir')
   })

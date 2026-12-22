@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build the per-platform native subpackage @chdb/lib-<platform> from the already
 # built addon (build/Release/chdb_node.node) + libchdb. CI runs this on each of
-# the 4 target runners; the result is published as a versioned npm subpackage
+# the 5 target runners; the result is published as a versioned npm subpackage
 # that the main package pulls in via optionalDependencies (loader §4 / Item 1).
 #
 # Version: pass CHDB_LIB_VERSION (the chdb-core release line, e.g. 26.5.0 — the
@@ -16,8 +16,13 @@ case "$(uname -s)/$(uname -m)" in
   Darwin/x86_64)  PLAT=darwin-x64;       OS=darwin; CPU=x64;   LIBC="" ;;
   Linux/x86_64)   PLAT=linux-x64-gnu;    OS=linux;  CPU=x64;   LIBC=glibc ;;
   Linux/aarch64)  PLAT=linux-arm64-gnu;  OS=linux;  CPU=arm64; LIBC=glibc ;;
+  MINGW*/x86_64|MSYS*/x86_64|CYGWIN*/x86_64)
+                  PLAT=win32-x64;        OS=win32;  CPU=x64;   LIBC="" ;;
   *) echo "Unsupported platform: $(uname -s)/$(uname -m)" >&2; exit 1 ;;
 esac
+
+LIB=libchdb.so
+[[ "$OS" == "win32" ]] && LIB=libchdb.dll
 
 PKG="npm/@chdb/lib-${PLAT}"
 echo "Building $PKG (version $VERSION)"
@@ -25,13 +30,14 @@ rm -rf "$PKG"
 mkdir -p "$PKG"
 
 cp build/Release/chdb_node.node "$PKG/"
-cp libchdb.so "$PKG/"
+cp "$LIB" "$PKG/"
 
 # Fix the runtime library path so the addon finds libchdb.so sitting next to it
 # in the subpackage (dev build referenced @loader_path/../../libchdb.so).
+# Windows needs no fix: it looks for libchdb.dll beside the addon.
 if [[ "$OS" == "darwin" ]]; then
   install_name_tool -change @loader_path/../../libchdb.so @loader_path/libchdb.so "$PKG/chdb_node.node"
-else
+elif [[ "$OS" == "linux" ]]; then
   # node-gyp links the addon against the absolute build path
   # (<module_root_dir>/libchdb.so) and libchdb.so carries no DT_SONAME, so ld
   # bakes that absolute path as the DT_NEEDED. `--set-rpath '$ORIGIN'` alone
@@ -73,7 +79,7 @@ cat > "$PKG/package.json" <<EOF
   "main": "index.js",
   "os": ["${OS}"],
   "cpu": ["${CPU}"]${LIBC_FIELD},
-  "files": ["chdb_node.node", "libchdb.so", "index.js"],
+  "files": ["chdb_node.node", "${LIB}", "index.js"],
   "license": "Apache-2.0"
 }
 EOF

@@ -39,6 +39,10 @@
 #      at 11.0 today only because no runner has moved yet — binding.gyp now says
 #      it and this checks it.
 #
+#   4. On Windows, no Visual C++ runtime DLL. Node's build settings link the
+#      runtime into the addon; without that the addon loads only where the
+#      Visual C++ Redistributable is installed, which every build machine has.
+#
 # Usage: assert-runtime-baseline.sh <path-to-chdb_node.node>
 set -euo pipefail
 
@@ -63,6 +67,16 @@ if [ "$(uname -s)" = "Darwin" ]; then
   echo "assert-runtime-baseline: OK — $(basename "$NODE_FILE") loads on macOS $minos and up (baseline $MAX_MACOS)"
   exit 0
 fi
+
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    # The import table names the DLLs in plain ASCII.
+    crt=$(grep -aioE '(vcruntime|msvcp|concrt)[0-9]+[0-9_a-z]*\.dll' "$NODE_FILE" | sort -u || true)
+    [ -z "$crt" ] || fail $'the addon needs the Visual C++ Redistributable; link the runtime statically (/MT).\nDLLs demanded:\n'"$crt"
+    echo "assert-runtime-baseline: OK — $(basename "$NODE_FILE") needs no Visual C++ runtime DLL"
+    exit 0
+    ;;
+esac
 
 if [ "$(uname -s)" != "Linux" ]; then
   echo "assert-runtime-baseline: skipped on $(uname -s) — nothing known about its runtime floors"

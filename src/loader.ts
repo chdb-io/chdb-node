@@ -13,12 +13,13 @@
 import { join } from 'path'
 import { ChdbPlatformUnsupportedError, ChdbBinaryVersionMismatchError } from './errors'
 
-/** First-batch platforms: no musl, no Windows. */
+/** The platforms chdb is prebuilt for. No musl; Windows on x64 only. */
 const PLATFORM_PACKAGES: Readonly<Record<string, string>> = {
   'darwin-arm64': '@chdb/lib-darwin-arm64',
   'darwin-x64': '@chdb/lib-darwin-x64',
   'linux-x64': '@chdb/lib-linux-x64-gnu',
   'linux-arm64': '@chdb/lib-linux-arm64-gnu',
+  'win32-x64': '@chdb/lib-win32-x64',
 }
 
 export function platformKey(): string {
@@ -66,10 +67,10 @@ export function loadNative(): any {
 
   // 3) unsupported
   const hint =
-    process.platform === 'win32'
-      ? 'Windows is not supported; use WSL2.'
-      : pkg
-        ? `Expected optional dependency ${pkg}.`
+    pkg
+      ? `Expected optional dependency ${pkg}.`
+      : process.platform === 'win32'
+        ? `On Windows chdb supports x64 only, and this Node.js is ${process.arch}.`
         : `Platform ${key} is not supported.`
   throw new ChdbPlatformUnsupportedError(
     `chdb: no native binding for ${key}. ${hint} Tried: ${tried.join('; ')}`,
