@@ -21,6 +21,7 @@ import type { RestoreProgress } from '../../src/durable/object'
 import { DurableObject } from '../../src/durable/object'
 import { isDurableErrorOf } from '../../src/durable/errors'
 import { LIMITS } from '../../src/durable/types'
+import { REMOVE_TREE } from '../../src/remove-tree'
 import { FakeEngine, FaultBackend } from './fakes'
 
 const FAST = {
@@ -36,7 +37,7 @@ const open: DurableObject[] = []
 
 afterEach(async () => {
   for (const o of open.splice(0)) await o.close().catch(() => {})
-  for (const r of roots.splice(0)) await rm(r, { recursive: true, force: true })
+  for (const r of roots.splice(0)) await rm(r, REMOVE_TREE)
 })
 
 interface Harness {

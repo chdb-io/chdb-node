@@ -40,6 +40,7 @@ import {
   type ChdbDurableNative,
 } from '../../src/durable/adapters/chdb-node'
 import { loadNative } from '../../src/loader'
+import { REMOVE_TREE } from '../../src/remove-tree'
 
 const CREATE = 'CREATE TABLE events (id UInt64, note String) ENGINE = MergeTree ORDER BY id'
 
@@ -53,7 +54,7 @@ beforeAll(async () => {
 
 afterEach(async () => {
   for (const o of openObjects.splice(0)) await o.close().catch(() => {})
-  for (const r of roots.splice(0)) await rm(r, { recursive: true, force: true })
+  for (const r of roots.splice(0)) await rm(r, REMOVE_TREE)
 })
 
 async function namespace(): Promise<DurableNamespace> {
