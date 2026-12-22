@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import { spawnSync } from 'node:child_process'
 
+// Called before waiting for the worker's messages: the last one and the exit can
+// arrive together, and an exit nobody listens for yet is missed.
+const exitOf = `
+      const exitOf=worker=>new Promise((resolve,reject)=>worker.once('exit',code=>code===0?resolve():reject(Error('exit '+code))));`
+
 describe('Arrow source in a worker isolate', () => {
   it('does not close a main-thread Session when the worker env exits', () => {
     const workerCode = `
@@ -12,11 +17,11 @@ describe('Arrow source in a worker isolate', () => {
         parentPort.postMessage('ok');
       })().catch(e=>{parentPort.postMessage(e.message);process.exitCode=1});
     `
-    const script = `
+    const script = `${exitOf}
       const {Worker}=require('node:worker_threads'),m=require('./index.js');
       (async()=>{const s=new m.Session();
         try{const worker=new Worker(${JSON.stringify(workerCode)},{eval:true,workerData:{path:s.path}});
-          const exited=new Promise((resolve,reject)=>worker.once('exit',code=>code===0?resolve():reject(Error('exit '+code))));
+          const exited=exitOf(worker);
           const value=await new Promise((resolve,reject)=>{
             worker.once('message',resolve);worker.once('error',reject)
           });
@@ -37,7 +42,7 @@ describe('Arrow source in a worker isolate', () => {
   })
 
   it('refuses a second isolate while a borrowed Arrow registration is live', () => {
-    const script = `
+    const script = `${exitOf}
       const {Worker}=require('node:worker_threads'),m=require('./index.js'),a=require('apache-arrow');
       (async()=>{const s=new m.Session();
         const b=new a.Table({x:a.vectorFromArray([1],new a.Int32())});
@@ -46,16 +51,18 @@ describe('Arrow source in a worker isolate', () => {
           const worker=new Worker("const m=require('./index.js'),{parentPort,workerData}=require('node:worker_threads');"+
             "try{new m.Session(workerData.path);parentPort.postMessage('unexpected success')}"+
             "catch(e){parentPort.postMessage(e.message)}",{eval:true,workerData:{path:s.path}});
+          const exited=exitOf(worker);
           const message=await new Promise((resolve,reject)=>{worker.once('message',resolve);worker.once('error',reject)});
           if(!/another Node isolate/.test(message))throw Error(message);
-          await new Promise((resolve,reject)=>worker.once('exit',code=>code===0?resolve():reject(Error('exit '+code))));
+          await exited;
           h.close();
           const reopened=new Worker("const m=require('./index.js'),{parentPort,workerData}=require('node:worker_threads');"+
             "try{const s=new m.Session(workerData.path);s.close();parentPort.postMessage('ok')}"+
             "catch(e){parentPort.postMessage(e.message)}",{eval:true,workerData:{path:s.path}});
+          const reopenedExited=exitOf(reopened);
           const ok=await new Promise((resolve,reject)=>{reopened.once('message',resolve);reopened.once('error',reject)});
           if(ok!=='ok')throw Error(ok);
-          await new Promise((resolve,reject)=>reopened.once('exit',code=>code===0?resolve():reject(Error('exit '+code))));
+          await reopenedExited;
         } finally {h.close();s.close();await m.drainPending()}
         console.log('isolated');
       })().catch(e=>{console.error(e);process.exitCode=1});
@@ -69,13 +76,14 @@ describe('Arrow source in a worker isolate', () => {
   })
 
   it('refuses a borrowed source while another isolate holds a Session', () => {
-    const script = `
+    const script = `${exitOf}
       const {Worker}=require('node:worker_threads'),m=require('./index.js'),a=require('apache-arrow');
       (async()=>{const s=new m.Session();
         const worker=new Worker("const m=require('./index.js'),{parentPort,workerData}=require('node:worker_threads');"+
           "const s=new m.Session(workerData.path);parentPort.postMessage('open');"+
           "parentPort.once('message',()=>{s.close();parentPort.postMessage('closed')})",
           {eval:true,workerData:{path:s.path}});
+        const exited=exitOf(worker);
         try {
           const opened=await new Promise((resolve,reject)=>{worker.once('message',resolve);worker.once('error',reject)});
           if(opened!=='open')throw Error(opened);
@@ -85,7 +93,7 @@ describe('Arrow source in a worker isolate', () => {
           worker.postMessage('close');
           const closed=await new Promise((resolve,reject)=>{worker.once('message',resolve);worker.once('error',reject)});
           if(closed!=='closed')throw Error(closed);
-          await new Promise((resolve,reject)=>worker.once('exit',code=>code===0?resolve():reject(Error('exit '+code))));
+          await exited;
           const source=m.registerArrowSource(b,{session:s});source.close();
         } finally {s.close();await m.drainPending()}
         console.log('ownership enforced');
