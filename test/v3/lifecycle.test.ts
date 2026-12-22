@@ -136,7 +136,7 @@ describe('signal handlers (D3: default OFF, opt-in only)', () => {
 describe('repeated start/stop stability (#17)', () => {
   // The loop blocks this thread, and vitest gives up on a worker it has not
   // heard from for a minute. A cycle takes longer on Windows, so do fewer.
-  const cycles = process.platform === 'win32' ? 200 : 1000
+  const cycles = process.platform === 'win32' ? 100 : 1000
   it(`survives ${cycles} create/query/close cycles without crashing`, () => {
     for (let i = 0; i < cycles; i++) {
       const s = new Session()

@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import { spawnSync } from 'node:child_process'
 
+// A child process loads the engine first, which can take seconds on Windows.
+const CHILD_TIMEOUT = 25_000
+
 // Called before waiting for the worker's messages: the last one and the exit can
 // arrive together, and an exit nobody listens for yet is missed.
 const exitOf = `
@@ -34,7 +37,7 @@ describe('Arrow source in a worker isolate', () => {
       })().catch(e=>{console.error(e);process.exitCode=1});
     `
     const child = spawnSync(process.execPath, ['-e', script], {
-      cwd: process.cwd(), encoding: 'utf8', timeout: 8_000,
+      cwd: process.cwd(), encoding: 'utf8', timeout: CHILD_TIMEOUT,
     })
     expect(child.error).toBeUndefined()
     expect(child.status).toBe(0)
@@ -68,7 +71,7 @@ describe('Arrow source in a worker isolate', () => {
       })().catch(e=>{console.error(e);process.exitCode=1});
     `
     const child = spawnSync(process.execPath, ['-e', script], {
-      cwd: process.cwd(), encoding: 'utf8', timeout: 8_000,
+      cwd: process.cwd(), encoding: 'utf8', timeout: CHILD_TIMEOUT,
     })
     expect(child.error).toBeUndefined()
     expect(child.status).toBe(0)
@@ -100,7 +103,7 @@ describe('Arrow source in a worker isolate', () => {
       })().catch(e=>{console.error(e);process.exitCode=1});
     `
     const child = spawnSync(process.execPath, ['-e', script], {
-      cwd: process.cwd(), encoding: 'utf8', timeout: 8_000,
+      cwd: process.cwd(), encoding: 'utf8', timeout: CHILD_TIMEOUT,
     })
     expect(child.error).toBeUndefined()
     expect(child.status).toBe(0)
@@ -127,7 +130,7 @@ describe('Arrow source in a worker isolate', () => {
       });
     `
     const child = spawnSync(process.execPath, ['-e', script], {
-      cwd: process.cwd(), encoding: 'utf8', timeout: 8_000,
+      cwd: process.cwd(), encoding: 'utf8', timeout: CHILD_TIMEOUT,
     })
     expect(child.error).toBeUndefined()
     expect(child.status).toBe(0)
