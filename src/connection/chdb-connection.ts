@@ -135,9 +135,10 @@ const rootRequire = require("../../index.js") as {
     arch: string;
     napi?: number;
   };
+  _removeWhenClosed(dir: string, remove: () => void): void;
 };
 
-const { Session: SessionCtor, version } = rootRequire;
+const { Session: SessionCtor, version, _removeWhenClosed } = rootRequire;
 
 // ---------------------------------------------------------------------------
 // :memory: refcounted shared dir — libchdb binds exactly one data dir per
@@ -165,11 +166,7 @@ function releaseMemoryDir(): void {
     const dir = memoryDir;
     memoryDir = null;
     memoryRefs = 0;
-    try {
-      rmSync(dir, REMOVE_TREE);
-    } catch {
-      /* best-effort */
-    }
+    _removeWhenClosed(dir, () => rmSync(dir, REMOVE_TREE));
   }
 }
 

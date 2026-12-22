@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os'
 import { join, basename } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { Session } from '../../index.js'
+import { Session, drainPending } from '../../index.js'
+import { ChdbConnection } from '../../src/connection'
 
 const repoRoot = fileURLToPath(new URL('../../', import.meta.url))
 const indexPath = join(repoRoot, 'index.js')
@@ -37,6 +38,39 @@ describe('temp dir + close()/open/cleanup (D4, §10)', () => {
     const p = s.path
     s[Symbol.dispose]()
     expect(existsSync(p)).toBe(false)
+  })
+
+  // The aborted query still runs when close() returns, so the connection goes
+  // later, and Windows can delete the directory only after that.
+  it('removes the :memory: directory after a close that had to wait for a query', async () => {
+    const conn = new ChdbConnection({ path: ':memory:' })
+    const dir = conn.chdb.session.path
+    const ac = new AbortController()
+    const p = conn.query({ query: 'SELECT sleep(0.5) FORMAT CSV', abort_signal: ac.signal })
+    ac.abort()
+    await expect(p).rejects.toThrow()
+    expect(existsSync(dir)).toBe(true)
+    await conn.close()
+    await drainPending()
+    expect(existsSync(dir)).toBe(false)
+  })
+
+  it('leaves no temp dir behind when another session at its path closes last', () => {
+    const owner = new Session()
+    const other = new Session(owner.path)
+    try {
+      owner.query('CREATE TABLE t (x Int64) ENGINE = MergeTree ORDER BY x')
+      owner.query('INSERT INTO t VALUES (7)')
+      owner.close()
+      // Elsewhere the directory goes with the session that made it.
+      if (process.platform === 'win32') {
+        expect(other.query('SELECT x FROM t', 'CSV').trim()).toBe('7')
+      }
+    } finally {
+      owner.close()
+      other.close()
+    }
+    expect(existsSync(owner.path)).toBe(false)
   })
 })
 
