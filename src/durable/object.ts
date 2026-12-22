@@ -57,6 +57,7 @@ import {
 import { coldHead, parseHead, serializeHead } from './head'
 import { HEAD_KEY, checkpointKey, uuid8, walKey } from './keys'
 import { Mutex } from './mutex'
+import { REMOVE_TREE } from '../remove-tree'
 import {
   assertEngineCompatible,
   assertReadable,
@@ -630,7 +631,7 @@ export class DurableObject {
       if (leaseTaken) {
         await releaseLease(deps.backend, leaseTaken, instance).catch(() => {})
       }
-      if (scratch) await rm(scratch.root, { recursive: true, force: true }).catch(() => {})
+      if (scratch) await rm(scratch.root, REMOVE_TREE).catch(() => {})
       throw e
     }
   }
@@ -777,7 +778,7 @@ export class DurableObject {
       failure ??= e
     }
     try {
-      await rm(this.scratch.root, { recursive: true, force: true })
+      await rm(this.scratch.root, REMOVE_TREE)
     } catch (e) {
       failure ??= e
     }

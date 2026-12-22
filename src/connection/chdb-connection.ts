@@ -52,6 +52,7 @@ import type {
   Connection,
 } from "./connection";
 import { makeChdbExtension, type ChdbExtension } from "./extension";
+import { REMOVE_TREE } from "../remove-tree";
 
 /**
  * Wrap a chdb-node native Session call so any thrown error is reshaped
@@ -165,7 +166,7 @@ function releaseMemoryDir(): void {
     memoryDir = null;
     memoryRefs = 0;
     try {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(dir, REMOVE_TREE);
     } catch {
       /* best-effort */
     }

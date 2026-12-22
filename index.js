@@ -36,6 +36,7 @@ function prepArrow(query, opts, defaultFormat) {
 }
 const { formatParamValue } = require('./dist/serialize.js');
 const { ChdbResult } = require('./dist/result.js');
+const { REMOVE_TREE } = require('./dist/remove-tree.js');
 const { arrowTableFromDirect } = require('./dist/arrow-direct.js');
 const { buildInsertSQL } = require('./dist/insert.js');
 const { buildRawInsertPrefix, isRawValues, isStreamValues } = require('./dist/rawInsert.js');
@@ -1218,7 +1219,7 @@ class Session {
     const inTmp = real.startsWith(realTmp + path.sep);
     const named = path.basename(real).startsWith(TMP_PREFIX);
     if (inTmp && named) {
-      rmSync(real, { recursive: true, force: true });
+      rmSync(real, REMOVE_TREE);
     } else {
       process.emitWarning(`chdb: refusing to delete ${real}: not a chdb-node temp dir`);
     }
