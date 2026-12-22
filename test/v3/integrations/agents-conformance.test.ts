@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { dirname, resolve } from 'node:path'
+import { dirname, resolve, sep } from 'node:path'
 // @ts-ignore - .mjs base resolved at runtime
 import { ChDBTool } from '../../../integrations/agents/tool.mjs'
 // @ts-ignore
@@ -18,7 +18,9 @@ import { CONTRACT_VERSION, capabilities } from '../../../integrations/agents/des
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const CONF = resolve(HERE, '../../../integrations/agents/conformance')
-const FIXTURES = resolve(CONF, 'fixtures')
+// With / on Windows too: the cases paste this path into SQL string literals,
+// where a backslash starts an escape sequence.
+const FIXTURES = resolve(CONF, 'fixtures').replaceAll(sep, '/')
 
 const records = readFileSync(resolve(CONF, 'cases.jsonl'), 'utf8')
   .split('\n')
