@@ -211,7 +211,7 @@ jobs:
         # every Node version, is built on Node 22 before switching to the version
         # to test.
         run: npm install --no-save --ignore-scripts node-gyp@12.4.0
-      # Temporary: libchdb.dll from chdb-io/chdb-core#CORE_PR, until a chdb-core release has
+      # Temporary: libchdb.dll from chdb-io/chdb-core#396, until a chdb-core release has
       # windows-x86_64-libchdb.tar.gz and the engine pin moves to it. Then this step is
       # `npm run libchdb`, as in the other jobs.
       - name: Download libchdb.dll from chdb-core's CI
@@ -221,7 +221,7 @@ jobs:
           id=$(gh api "repos/chdb-io/chdb-core/actions/artifacts?name=chdb-windows-x86_64-libchdb&per_page=100" \
             --jq '[.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == "windows-libchdb")][0].id')
           gh api "repos/chdb-io/chdb-core/actions/artifacts/$id/zip" > artifact.zip
-          unzip -o artifact.zip && rm artifact.zip
+          7z x -y artifact.zip && rm artifact.zip
           tar -xzf windows-x86_64-libchdb.tar.gz && rm windows-x86_64-libchdb.tar.gz
       - name: Build (addon + dist)
         run: npm run build
