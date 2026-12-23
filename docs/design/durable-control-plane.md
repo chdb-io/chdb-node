@@ -418,6 +418,10 @@ On Windows a symlink needs administrator rights or Developer Mode, so `head.json
 is a second hard link to the current version file there, and the highest version
 in the chain is the current one.
 
+Object ids and keys that Windows changes or reserves, such as `a.`, `a:b` or `NUL`,
+are refused there. Two object ids that differ only in case are one object on
+Windows, and on macOS with its default file system.
+
 A fixture written by another binding has a plain `head.json`, which reads fine
 (the ETag is then a content digest) and is adopted into the chain on the first
 replace. A plain-file reader continues to see a correct `head.json` through the

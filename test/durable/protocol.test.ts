@@ -19,7 +19,7 @@ import { coldHead, parseHead, serializeHead } from '../../src/durable/head'
 import { assertEngineCompatible, assertReadable, assertWritable } from '../../src/durable/negotiate'
 import { compareEngineVersions, maxEngineVersion, parseEngineVersion } from '../../src/durable/version'
 import { decodeWalSegment, encodeWalSegment, walLineBytes } from '../../src/durable/wal'
-import { checkpointKey, isValidObjectKey, walKey } from '../../src/durable/keys'
+import { checkpointKey, isPlainWindowsName, isValidObjectKey, walKey } from '../../src/durable/keys'
 import { LIMITS } from '../../src/durable/types'
 import { LocalDurableBackend } from '../../src/durable/backends/local'
 import { DurableNamespace } from '../../src/durable/namespace'
@@ -365,6 +365,15 @@ describe('object keys', () => {
       expect(isValidObjectKey(bad), bad).toBe(false)
     }
     expect(isValidObjectKey('wal/1-1-abcdefab.jsonl')).toBe(true)
+  })
+
+  it('tells the names apart that Windows changes or reserves', () => {
+    for (const bad of ['C:x', 'a:1', 'a.', 'a ', 'a?', 'a\n', 'nul', 'CON.txt', 'NUL .txt', 'com1.jsonl', 'LPT9', 'COM¹', 'CONIN$']) {
+      expect(isPlainWindowsName(bad), bad).toBe(false)
+    }
+    for (const good of ['3-9-acde5678.jsonl', 'tenant-123', '..metadata', 'com', 'com10', 'con1', 'null', 'a b']) {
+      expect(isPlainWindowsName(good), good).toBe(true)
+    }
   })
 })
 
@@ -757,6 +766,15 @@ describe('local backend conditional operations', () => {
     }
   })
 
+  it.runIf(process.platform === 'win32')('refuses a key that is not a file name on Windows', async () => {
+    const be = await backend()
+    for (const key of ['wal/NUL', 'wal./1.jsonl', 'wal/1.jsonl:stream', 'C:/escape']) {
+      await expect(be.getBytes(key), key).rejects.toThrow(/not a file name on Windows/)
+      await expect(be.putBytesIfAbsent(key, Buffer.from('x')), key).rejects.toThrow(/not a file name on Windows/)
+    }
+    expect(existsSync(be.root)).toBe(false)
+  })
+
   it('publishes into a prefix that does not exist yet, and only walks once', async () => {
     // The first publish creates the directory chain, whose entries are as
     // unflushed as the object itself; the walk covers them. Later publishes
@@ -854,6 +872,15 @@ describe('namespace URL schemes', () => {
     // Dropping the host silently would resolve `local://data/objects` to
     // `/objects`, which is not what anyone wrote.
     expect((await openMissing('local://data/objects')).message).toMatch(/takes a path, not a host/)
+  })
+
+  it.runIf(process.platform === 'win32')('refuses an object id that is not a directory name on Windows', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'scheme-'))
+    const ns = new DurableNamespace(pathToFileURL(join(root, 'ns')).href, { engineFactory })
+    for (const id of ['a.', 'a ', 'a:b', 'C:x', 'NUL', 'COM1', 'COM¹']) {
+      await expect(ns.open(id), id).rejects.toThrow(/not a directory name on Windows/)
+    }
+    expect(existsSync(join(root, 'ns'))).toBe(false)
   })
 
   it('refuses a relative path and a malformed percent-escape', async () => {

@@ -112,7 +112,7 @@ import type { Readable } from 'stream'
 import { randomUUID } from 'crypto'
 import { DurableBackendError } from '../errors'
 import { sha256Hex } from '../digest'
-import { HEAD_KEY, isValidObjectKey } from '../keys'
+import { HEAD_KEY, isPlainWindowsName, isValidObjectKey } from '../keys'
 import type { DurableBackend, GetWithEtag, PutOutcome, ReplaceOutcome } from '../backend'
 
 /**
@@ -235,6 +235,9 @@ export class LocalDurableBackend implements DurableBackend {
   private pathFor(key: string): string {
     if (!isValidObjectKey(key)) {
       throw new DurableBackendError(`durable: refusing to resolve invalid key ${JSON.stringify(key)}`)
+    }
+    if (WINDOWS && !key.split('/').every(isPlainWindowsName)) {
+      throw new DurableBackendError(`durable: key ${JSON.stringify(key)} is not a file name on Windows`)
     }
     const full = resolve(this.root, key)
     const rel = relative(this.root, full)
