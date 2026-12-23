@@ -10,7 +10,7 @@
 
 import { describe, expect, it } from 'vitest'
 import { existsSync } from 'fs'
-import { chmod, mkdir, mkdtemp, readFile, writeFile } from 'fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'fs/promises'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { pathToFileURL } from 'url'
@@ -713,6 +713,25 @@ describe('local backend conditional operations', () => {
     expect(last.etag).toBe('v20')
     expect(JSON.parse(Buffer.from(last.bytes).toString()).n).toBe(20)
     expect(await readFile(join(be.root, 'head.json'))).toEqual(Buffer.from(last.bytes))
+  })
+
+  it.runIf(process.platform === 'win32')('reports a write whose pointer cannot be moved on Windows as replaced', async () => {
+    // Reporting a failure would let the caller write the same change again. A
+    // directory in the place of head.json stands for a file somebody holds open.
+    const be = await backend()
+    const etag = await chained(be)
+    const pointer = join(be.root, 'head.json')
+    await rm(pointer)
+    await mkdir(pointer)
+    expect(await be.replaceIfMatch('head.json', Buffer.from('{"v":1}'), etag)).toEqual({ status: 'replaced', etag: 'v2' })
+    const head = (await be.getBytesWithEtag('head.json'))!
+    expect(head.etag).toBe('v2')
+    expect(Buffer.from(head.bytes).toString()).toBe('{"v":1}')
+
+    // The next write moves the pointer again.
+    await rm(pointer, { recursive: true })
+    await be.replaceIfMatch('head.json', Buffer.from('{"v":2}'), head.etag)
+    expect(await readFile(pointer, 'utf8')).toBe('{"v":2}')
   })
 
   it('publishes a staged file with its contents flushed, on every path', async () => {

@@ -518,7 +518,9 @@ export class LocalDurableBackend implements DurableBackend {
 
   /** Point the mutable key at a version. Atomic, and idempotent across racers. */
   private async publishPointer(path: string, version: number): Promise<void> {
-    if (WINDOWS) return this.linkPointer(path, version)
+    // On Windows the version is current even without the pointer, so a head.json
+    // that somebody keeps open does not fail the write. The next write moves it.
+    if (WINDOWS) return this.linkPointer(path, version).catch(() => {})
     const tmpLink = await this.tmpPath()
     try {
       await symlink(`${VERSIONS_DIR}/${version}.json`, tmpLink)
