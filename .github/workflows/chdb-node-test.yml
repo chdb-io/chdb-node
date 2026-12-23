@@ -10,10 +10,11 @@ on:
 
 # update_libchdb.sh pins a published chdb-core libchdb across all five target
 # platforms, so the full v2 + v3 suite is expected green here. The pin is
-# currently the v26.11.2-rc.3 release candidate, the first engine to export the
-# scalar function ABI. v26.7.3 was the first stable release to export the
-# Durable V1 ABI (chdb_backup_database_n / chdb_restore_database_n /
-# chdb_classify_query_n); v26.7.2-rc.2 was the candidate that introduced them.
+# currently the v26.12.1-rc.1 release candidate, the first release with a libchdb
+# for Windows. v26.11.2-rc.3 was the first engine to export the scalar function
+# ABI. v26.7.3 was the first stable release to export the Durable V1 ABI
+# (chdb_backup_database_n / chdb_restore_database_n / chdb_classify_query_n);
+# v26.7.2-rc.2 was the candidate that introduced them.
 
 # Harden the registry fetch so a transient reset (e.g. ECONNRESET during
 # install) retries instead of reddening the job. Combined with the per-job
@@ -211,18 +212,8 @@ jobs:
         # every Node version, is built on Node 22 before switching to the version
         # to test.
         run: npm install --no-save --ignore-scripts node-gyp@12.4.0
-      # Temporary: libchdb.dll from chdb-io/chdb-core#396, until a chdb-core release has
-      # windows-x86_64-libchdb.tar.gz and the engine pin moves to it. Then this step is
-      # `npm run libchdb`, as in the other jobs.
-      - name: Download libchdb.dll from chdb-core's CI
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          id=$(gh api "repos/chdb-io/chdb-core/actions/artifacts?name=chdb-windows-x86_64-libchdb&per_page=100" \
-            --jq '[.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == "windows-libchdb")][0].id')
-          gh api "repos/chdb-io/chdb-core/actions/artifacts/$id/zip" > artifact.zip
-          7z x -y artifact.zip && rm artifact.zip
-          tar -xzf windows-x86_64-libchdb.tar.gz && rm windows-x86_64-libchdb.tar.gz
+      - name: Fetch libchdb
+        run: npm run libchdb
       - name: Build (addon + dist)
         run: npm run build
       - name: Exercise the freshly built addon (not the published prebuilt)

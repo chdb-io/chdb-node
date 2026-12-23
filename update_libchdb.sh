@@ -16,13 +16,15 @@ set -e
 # count and target-database proof. chdb/durable's engine adapter cannot be built
 # without them. v26.7.3 is the first stable release that exports them.
 #
-# The pin is currently a release candidate: v26.11.2-rc.3 is the first engine
-# that exports the scalar function ABI (chdb_create_scalar_function and
-# chdb_drop_scalar_function). chdb_version() on it returns the full
-# "26.11.2-rc.3", suffix and all. Durable records that string in
+# The scalar function ABI (chdb_create_scalar_function and
+# chdb_drop_scalar_function) needs v26.11.2-rc.3 or later.
+#
+# The pin is currently a release candidate: v26.12.1-rc.1 is the first release
+# with a libchdb for Windows. chdb_version() on it returns the full
+# "26.12.1-rc.1", suffix and all. Durable records that string in
 # head.engine.version and raises min_reader to it on every write. A pre-release
 # sorts below the release it leads to, so an object written against this RC
-# stays readable by the eventual stable, but every earlier engine (26.11.1 and
+# stays readable by the eventual stable, but every earlier engine (26.12.0 and
 # before) is refused it with engine_incompatible from then on.
 #
 # The direct Arrow ABI and registration ownership fixes were first validated
@@ -30,7 +32,7 @@ set -e
 #
 # Keep the pin on its own line and literal: the release check greps for it when
 # it proposes a bump.
-CHDB_ENGINE_PIN=v26.11.2-rc.3
+CHDB_ENGINE_PIN=v26.12.1-rc.1
 
 # CHDB_ENGINE_VERSION overrides the pin, which is how the release check runs the
 # suite against an engine this repository has not adopted yet. It is a different
@@ -58,7 +60,7 @@ LATEST_RELEASE="${CHDB_ENGINE_VERSION:-$CHDB_ENGINE_PIN}"
 # ERR_DLOPEN_FAILED instead.
 #
 # The publish and cleanroom workflows read CHDB_LIB_VERSION from here.
-LIBCHDB_NPM_VERSION=26.11.2-rc.3.1
+LIBCHDB_NPM_VERSION=26.12.1-rc.1.1
 
 # Download the correct version based on the platform
 LIBRARY=libchdb.so
