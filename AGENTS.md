@@ -12,8 +12,8 @@ loss past 2^53 (e.g. nanosecond timestamps). Custom per-row compute can run as a
 UDF (experimental) inside the engine instead of a `worker_threads` pool, or as a JS
 scalar function (`registerScalarFunction`) that SQL calls once per block of rows.
 
-`npm i chdb`. Prebuilt for Linux x64/arm64-glibc and macOS x64/arm64; Windows is
-unsupported (use WSL2).
+`npm i chdb`. Prebuilt for Linux x64/arm64-glibc, macOS x64/arm64 and Windows x64
+(Windows 10 1607 / Server 2016 or later, CPU with AVX2; not ARM64 Windows).
 
 ## Pick an entry point
 

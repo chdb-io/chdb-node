@@ -7,8 +7,9 @@ Iceberg, Delta Lake). Powered by the full ClickHouse engine (1000+ SQL functions
 
 Install: `npm i chdb`
 Runtimes: Node 18/20/22, Bun, Deno.
-Platforms: linux-x64-gnu, linux-arm64-gnu, darwin-x64, darwin-arm64 (prebuilt; no
-node-gyp, no Python, no postinstall download). Windows unsupported — use WSL2.
+Platforms: linux-x64-gnu, linux-arm64-gnu, darwin-x64, darwin-arm64, win32-x64
+(prebuilt; no node-gyp, no Python, no postinstall download). Windows needs Windows 10
+1607 / Server 2016 or later and a CPU with AVX2; win32-arm64 is unsupported.
 Native binary ships as per-platform `@chdb/lib-*` optionalDependencies, version-
 locked to a ClickHouse release.
 

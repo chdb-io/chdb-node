@@ -139,6 +139,12 @@ const call = (name: string, args: Expr[]): Expr => ({ kind: 'Function', name, ar
 const decode = (raw: string): string | undefined =>
   raw === '' ? undefined : decodeURIComponent(raw)
 
+/** The path of a file: url. On Windows its pathname is `/C:/data/x.csv`, for `C:/data/x.csv`. */
+function filePath(url: URL): string {
+  const path = decode(url.pathname) ?? ''
+  return process.platform === 'win32' ? path.replace(/^\/(?=[A-Za-z]:\/)/, '') : path
+}
+
 /** Split a `qualifier.object` name into its parts (a bare name has no qualifier). */
 function splitName(name: string): [string | undefined, string] {
   const dot = name.indexOf('.')
@@ -195,7 +201,7 @@ export function buildSource(config: ConnectConfig): SourcePlan {
   }
 
   function locationArgs(): Expr[] {
-    const location = spec.fn === 'file' ? (decode(url.pathname) ?? '') : config.url
+    const location = spec.fn === 'file' ? filePath(url) : config.url
     const args: Expr[] = [bound(location)]
 
     const hasKey = config.accessKeyId !== undefined

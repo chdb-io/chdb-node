@@ -11,7 +11,7 @@ name: Engine release check
 # without changing its declaration produces no error at all.
 #
 # One Node version per platform on purpose: what is under test is the C ABI, and
-# that does not vary by Node version. Platform does vary, so all four stay.
+# that does not vary by Node version. Platform does vary, so all five stay.
 
 on:
   repository_dispatch:
@@ -36,7 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, macos-15-intel]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2025]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -74,10 +74,22 @@ jobs:
       - name: Install JS deps (no compile-on-install)
         run: npm install --ignore-scripts
 
+      - name: Use a node-gyp that knows Visual Studio 2026
+        # The Windows runner has no other version, and node-gyp knows it from
+        # 12.1.0 on. That one does not run on Node 18, which the test workflow
+        # still builds on, so package.json keeps the older one.
+        if: runner.os == 'Windows'
+        shell: bash
+        run: npm install --no-save --ignore-scripts node-gyp@12.4.0
+
+      # These say `shell: bash` for Windows. Its default is PowerShell, where the
+      # `bash` in an npm script can be the WSL one instead of Git Bash.
       - name: Fetch the published engine
+        shell: bash
         run: npm run libchdb
 
       - name: Build (addon + dist)
+        shell: bash
         run: npm run build
 
       - name: Exercise the freshly built addon (not the published prebuilt)
@@ -201,7 +213,7 @@ jobs:
 
           {
             echo "The release check ran the v2 and v3 suites against \`$ENGINE_VERSION\` on"
-            echo "all four platforms and they passed, so the engine can be adopted. This"
+            echo "all five platforms and they passed, so the engine can be adopted. This"
             echo "moves the pin $current → \`$ENGINE_VERSION\`."
             echo
             echo "\`LIBCHDB_NPM_VERSION\` and the \`@chdb/lib-<platform>\` pins move with it,"

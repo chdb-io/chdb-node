@@ -21,6 +21,7 @@ import type { RestoreProgress } from '../../src/durable/object'
 import { DurableObject } from '../../src/durable/object'
 import { isDurableErrorOf } from '../../src/durable/errors'
 import { LIMITS } from '../../src/durable/types'
+import { REMOVE_TREE } from '../../src/remove-tree'
 import { FakeEngine, FaultBackend } from './fakes'
 
 const FAST = {
@@ -36,7 +37,7 @@ const open: DurableObject[] = []
 
 afterEach(async () => {
   for (const o of open.splice(0)) await o.close().catch(() => {})
-  for (const r of roots.splice(0)) await rm(r, { recursive: true, force: true })
+  for (const r of roots.splice(0)) await rm(r, REMOVE_TREE)
 })
 
 interface Harness {
@@ -47,7 +48,7 @@ interface Harness {
   faults: FaultBackend[]
 }
 
-async function harness(options: { fault?: boolean } = {}): Promise<Harness> {
+async function harness(options: { fault?: boolean; leaseTtlMs?: number } = {}): Promise<Harness> {
   const root = await mkdtemp(join(tmpdir(), 'durable-sm-'))
   roots.push(root)
   const engines: FakeEngine[] = []
@@ -65,7 +66,7 @@ async function harness(options: { fault?: boolean } = {}): Promise<Harness> {
       faults.push(wrapped)
       return wrapped
     },
-    tuning: FAST,
+    tuning: { ...FAST, leaseTtlMs: options.leaseTtlMs ?? FAST.leaseTtlMs },
     scratchRoot: root,
   })
   return { root, objectDir: join(root, 'obj'), ns, engines, faults }
@@ -663,7 +664,10 @@ describe('foreign heads', () => {
 })
 
 describe('bounded buffer', () => {
-  /** Fill the buffer to just under the segment ceiling, cheaply. */
+  /**
+   * Fill the buffer to just under the segment ceiling, cheaply. On a slow
+   * machine that still outlasts the short lease of the other tests.
+   */
   async function fillTo(o: DurableObject, targetBytes: number): Promise<void> {
     const chunk = 'x'.repeat(1024 * 1024)
     while (o.pendingBytes + 2 * 1024 * 1024 < targetBytes) {
@@ -685,7 +689,7 @@ describe('bounded buffer', () => {
   })
 
   it('refuses the statement that would make the buffer unflushable', async () => {
-    const h = await harness()
+    const h = await harness({ leaseTtlMs: 30_000 })
     const o = await track(h.ns.open('obj', { database: 'mem' }))
     await fillTo(o, LIMITS.MAX_WAL_SEGMENT_BYTES)
 
@@ -710,7 +714,7 @@ describe('bounded buffer', () => {
     // The path that made this worth fixing: a transient failure leaves the
     // buffer intact by design, and a caller that keeps writing used to walk
     // into a buffer no flush could ever encode.
-    const h = await harness({ fault: true })
+    const h = await harness({ fault: true, leaseTtlMs: 30_000 })
     const o = await track(h.ns.open('obj', { database: 'mem' }))
     await o.execute('INSERT INTO t VALUES (1)')
     for (let i = 0; i < 5; i++) h.faults[0]!.inject({ on: 'replace', result: 'not-replaced' })

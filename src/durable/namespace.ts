@@ -24,7 +24,7 @@ import { fileURLToPath } from 'url'
 import type { BackendFactory, DurableBackend } from './backend'
 import { LocalDurableBackend } from './backends/local'
 import type { EngineFactory } from './engine-adapter'
-import { objectPrefix } from './keys'
+import { isPlainWindowsName, objectPrefix } from './keys'
 import { DurableObject, type DurableOpenOptions, type DurableTuning } from './object'
 
 /** Builds a backend for one object, given the namespace URL and the object id. */
@@ -79,6 +79,11 @@ const localFilesystem: BackendSchemeFactory = (url, objectId) => {
   if (!isAbsolute(root)) {
     throw new RangeError(
       `durable: a ${url.protocol} namespace must be an absolute path, got ${url.href}`,
+    )
+  }
+  if (process.platform === 'win32' && !isPlainWindowsName(objectId)) {
+    throw new RangeError(
+      `durable: object id ${JSON.stringify(objectId)} is not a directory name on Windows`,
     )
   }
   return new LocalDurableBackend({ root: join(root, objectId) })

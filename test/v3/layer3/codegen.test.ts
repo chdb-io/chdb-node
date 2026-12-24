@@ -162,7 +162,7 @@ describe('CLI — end-to-end', () => {
     const ts = readFileSync(outFile, 'utf-8')
     expect(ts).toMatch(/export interface Db \{/)
     expect(ts).toMatch(/events: \{/)
-    expect(ts).toMatch(new RegExp(`source: file ${csv.replace(/[.+/]/g, '\\$&')}`))
+    expect(ts).toMatch(new RegExp(`source: file ${csv.replace(/[.+/\\]/g, '\\$&')}`))
   })
 
   it('--help exits 0, prints help to stdout, leaves stderr empty', async () => {

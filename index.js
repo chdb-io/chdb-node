@@ -36,6 +36,7 @@ function prepArrow(query, opts, defaultFormat) {
 }
 const { formatParamValue } = require('./dist/serialize.js');
 const { ChdbResult } = require('./dist/result.js');
+const { REMOVE_TREE } = require('./dist/remove-tree.js');
 const { arrowTableFromDirect } = require('./dist/arrow-direct.js');
 const { buildInsertSQL } = require('./dist/insert.js');
 const { buildRawInsertPrefix, isRawValues, isStreamValues } = require('./dist/rawInsert.js');
@@ -791,6 +792,23 @@ function removePendingTeardown(key) {
   if (n <= 1) pendingTeardownPaths.delete(key); else pendingTeardownPaths.set(key, n - 1);
 }
 
+// Temporary directories to delete, by the same key. Windows cannot delete a file
+// the engine has open, and trying again would block the thread that has to close
+// it, so there the removal waits for the last connection to the directory.
+const pendingRemovals = new Map();
+function removeWhenClosed(key, remove) {
+  pendingRemovals.set(key, remove);
+  runPendingRemoval(key);
+}
+function runPendingRemoval(key) {
+  const remove = pendingRemovals.get(key);
+  if (!remove) return;
+  if (process.platform === 'win32' &&
+      (pendingTeardownPaths.has(key) || [...openSessions].some((s) => s._key === key))) return;
+  pendingRemovals.delete(key);
+  try { remove(); } catch (_) { /* best effort */ }
+}
+
 // Wait until nothing native is outstanding: queries and inserts still running on
 // a libuv thread, and connections whose destruction close() deferred behind them.
 //
@@ -941,7 +959,7 @@ class Session {
     }
     try {
       const key = this.path ? resolvePath(this.path) : this.path;
-      this._key = key; // normalized directory, for the deferred-teardown bookkeeping
+      this._key = key; // normalized directory, for the teardown and removal bookkeeping
       this.connection = connectionArgs
         ? chdbNode.CreateConnection(key, connectionArgs)
         : chdbNode.CreateConnection(key);
@@ -1153,11 +1171,15 @@ class Session {
     }
     this._activeStream = null;
     const conn = this.connection;
+    const key = this._key;
     this.connection = null;
     const teardown = () => {
       retireArrowRegistrations(conn);
       if (conn) { try { chdbNode.CloseConnection(conn); } catch (_) { /* best effort */ } }
-      if (this.isTemp) { try { this.#removeTempDir(); } catch (_) { /* best effort */ } }
+    };
+    const removeDir = () => {
+      if (this.isTemp) removeWhenClosed(key, () => this.#removeTempDir());
+      else runPendingRemoval(key);
     };
     // Destroying the native connection while an op is still running on it aborts
     // the engine for the rest of the process. abort/timeout settle the JS promise
@@ -1168,7 +1190,6 @@ class Session {
     // connection is fully released.
     const hasArrowSources = [...arrowRegistrations.values()].some((entry) => entry.connection === conn);
     if (conn && (pendingNativeOps.size > 0 || (hasArrowSources && activeStreams.size > 0))) {
-      const key = this._key;
       addPendingTeardown(key);
       // Removed in the same tick as the teardown it guards, not in a later
       // .finally: the entry exists to answer "is this connection still alive",
@@ -1176,7 +1197,7 @@ class Session {
       // connection that is already gone.
       const deferred = Promise.allSettled([...pendingNativeOps]).then(() => new Promise((resolve) => {
         const finish = () => {
-          try { teardown(); } finally { removePendingTeardown(key); resolve(); }
+          try { teardown(); } finally { removePendingTeardown(key); removeDir(); resolve(); }
         };
         if (hasArrowSources) whenArrowIdle(finish);
         else finish();
@@ -1185,6 +1206,7 @@ class Session {
       deferred.finally(() => pendingNativeOps.delete(deferred));
     } else {
       teardown();
+      removeDir();
     }
   }
 
@@ -1218,7 +1240,7 @@ class Session {
     const inTmp = real.startsWith(realTmp + path.sep);
     const named = path.basename(real).startsWith(TMP_PREFIX);
     if (inTmp && named) {
-      rmSync(real, { recursive: true, force: true });
+      rmSync(real, REMOVE_TREE);
     } else {
       process.emitWarning(`chdb: refusing to delete ${real}: not a chdb-node temp dir`);
     }
@@ -1331,6 +1353,7 @@ module.exports = {
   registerScalarFunction, dropScalarFunction,
   Session, version, drainPending,
   _closeAllSessions, _drainPendingOps,
+  _removeWhenClosed: removeWhenClosed,
   _assertOutsideScalarFunction: assertOutsideScalarFunction,
   _whenOutsideScalarFunction: whenOutsideScalarFunction,
   _arrowRegisterColumns, _arrowRegisterBatches, _arrowRegisterReader,

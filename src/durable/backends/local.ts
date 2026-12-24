@@ -41,6 +41,13 @@
  * requires having read version N, which requires the symlink to already point
  * at it.
  *
+ * ## On Windows
+ *
+ * The chain is the same, but a symlink needs administrator rights or Developer
+ * Mode there, so `head.json` is a second hard link to the current version file
+ * and swapped in by the same rename. It does not say which version it is, so
+ * the chain alone decides: the highest version that exists is the current one.
+ *
  * ## Reading what another binding wrote
  *
  * A fixture produced elsewhere has a plain `head.json` file and no version
@@ -93,6 +100,7 @@ import {
   lstat,
   mkdir,
   open,
+  readdir,
   readFile,
   readlink,
   rename,
@@ -104,7 +112,7 @@ import type { Readable } from 'stream'
 import { randomUUID } from 'crypto'
 import { DurableBackendError } from '../errors'
 import { sha256Hex } from '../digest'
-import { isValidObjectKey } from '../keys'
+import { HEAD_KEY, isPlainWindowsName, isValidObjectKey } from '../keys'
 import type { DurableBackend, GetWithEtag, PutOutcome, ReplaceOutcome } from '../backend'
 
 /**
@@ -120,6 +128,9 @@ const VERSIONS_DIR = '.head-versions'
 const TMP_DIR = '.tmp'
 
 const VERSION_TARGET = /^\.head-versions\/(\d+)\.json$/
+const VERSION_FILE = /^(\d+)\.json$/
+
+const WINDOWS = process.platform === 'win32'
 
 function errno(e: unknown): string | undefined {
   return typeof e === 'object' && e !== null ? (e as NodeJS.ErrnoException).code : undefined
@@ -143,9 +154,12 @@ async function writeFileDurably(path: string, bytes: Uint8Array): Promise<void> 
   }
 }
 
-/** Flush a file's contents, addressed by path rather than by an open handle. */
+/**
+ * Flush a file's contents, addressed by path rather than by an open handle.
+ * Windows only flushes through a handle that may write.
+ */
 async function fsyncFile(path: string): Promise<void> {
-  const handle = await open(path, 'r')
+  const handle = await open(path, WINDOWS ? 'r+' : 'r')
   try {
     await handle.sync()
   } finally {
@@ -173,6 +187,23 @@ async function fsyncDir(path: string): Promise<void> {
     /* not supported here; nothing further to do */
   } finally {
     await handle.close()
+  }
+}
+
+/**
+ * `rename` for Windows, which refuses to replace a file while somebody has it
+ * open. A reader or a virus scanner does for a moment at a time, so this tries
+ * again for up to half a second.
+ */
+async function renameWithRetry(from: string, to: string): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await rename(from, to)
+    } catch (e) {
+      const inUse = ['EPERM', 'EACCES', 'EBUSY'].includes(errno(e) ?? '')
+      if (!inUse || attempt === 50) throw e
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
   }
 }
 
@@ -204,6 +235,9 @@ export class LocalDurableBackend implements DurableBackend {
   private pathFor(key: string): string {
     if (!isValidObjectKey(key)) {
       throw new DurableBackendError(`durable: refusing to resolve invalid key ${JSON.stringify(key)}`)
+    }
+    if (WINDOWS && !key.split('/').every(isPlainWindowsName)) {
+      throw new DurableBackendError(`durable: key ${JSON.stringify(key)} is not a file name on Windows`)
     }
     const full = resolve(this.root, key)
     const rel = relative(this.root, full)
@@ -402,6 +436,7 @@ export class LocalDurableBackend implements DurableBackend {
    * harmless — the next reader recomputes the same answer.
    */
   private async currentVersion(path: string): Promise<number | undefined> {
+    if (WINDOWS) return this.highestVersion(path)
     let start: number
     try {
       const target = await readlink(path)
@@ -439,6 +474,29 @@ export class LocalDurableBackend implements DurableBackend {
   }
 
   /**
+   * {@link currentVersion} on Windows, where no pointer names a version to step
+   * forward from and the directory is read instead. The same two rules hold:
+   * only the mutable key has a chain, and a directory that cannot be read is a
+   * backend failure, not an empty one.
+   */
+  private async highestVersion(path: string): Promise<number | undefined> {
+    if (path !== join(this.root, HEAD_KEY)) return undefined
+    let names: string[]
+    try {
+      names = await readdir(join(this.root, VERSIONS_DIR))
+    } catch (e) {
+      if (errno(e) === 'ENOENT') return undefined
+      throw new DurableBackendError(
+        `durable: failed to determine the current version of ${HEAD_KEY} in ${this.describe}`,
+        { cause: e },
+      )
+    }
+    let highest = 0
+    for (const name of names) highest = Math.max(highest, Number(VERSION_FILE.exec(name)?.[1] ?? 0))
+    return highest === 0 ? undefined : highest
+  }
+
+  /**
    * Whether a version has been published.
    *
    * Only `ENOENT` means no. Anything else — `EIO`, `EACCES` — means the answer
@@ -463,6 +521,9 @@ export class LocalDurableBackend implements DurableBackend {
 
   /** Point the mutable key at a version. Atomic, and idempotent across racers. */
   private async publishPointer(path: string, version: number): Promise<void> {
+    // On Windows the version is current even without the pointer, so a head.json
+    // that somebody keeps open does not fail the write. The next write moves it.
+    if (WINDOWS) return this.linkPointer(path, version).catch(() => {})
     const tmpLink = await this.tmpPath()
     try {
       await symlink(`${VERSIONS_DIR}/${version}.json`, tmpLink)
@@ -472,6 +533,31 @@ export class LocalDurableBackend implements DurableBackend {
       await unlink(tmpLink).catch(() => {})
       throw e
     }
+  }
+
+  /**
+   * {@link publishPointer} on Windows, with a hard link. A version is current
+   * there as soon as it exists, so another writer may have replaced it and
+   * moved the pointer before this rename moved it back. No later read repairs
+   * that, so this looks for a newer version itself.
+   */
+  private async linkPointer(path: string, version: number): Promise<void> {
+    let target = version
+    while (true) {
+      const tmpLink = await this.tmpPath()
+      try {
+        await link(join(this.root, VERSIONS_DIR, `${target}.json`), tmpLink)
+        await renameWithRetry(tmpLink, path)
+      } finally {
+        // Also after the rename: it can leave both names when they already
+        // were links to the same file.
+        await unlink(tmpLink).catch(() => {})
+      }
+      const highest = await this.highestVersion(path)
+      if (highest === undefined || highest <= target) break
+      target = highest
+    }
+    await fsyncDir(dirname(path))
   }
 
   /**

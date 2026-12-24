@@ -60,6 +60,21 @@ export function isValidObjectKey(key: unknown): key is string {
   return true
 }
 
+/**
+ * Does Windows take this path segment as the name it spells?
+ *
+ * Not when it holds a character no file name can, such as the colon of a drive
+ * or of a stream of another file, not when it ends in a dot or a space, which
+ * Windows drops, and not when it is a device such as `NUL` or `com1.jsonl`.
+ * The local backend asks; an object store has no such rule.
+ */
+export function isPlainWindowsName(segment: string): boolean {
+  return (
+    !/[<>:"|?*\x00-\x1f]|[. ]$/.test(segment) &&
+    !/^(con|prn|aux|nul|conin\$|conout\$|(com|lpt)[1-9¹²³]) *(\.|$)/i.test(segment)
+  )
+}
+
 /** Validate a key that came out of a head, or refuse the object as corrupt. */
 export function assertObjectKey(key: unknown, where: string): string {
   if (!isValidObjectKey(key)) {

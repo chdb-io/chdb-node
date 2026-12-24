@@ -1,7 +1,18 @@
 #include "chdb.h"
 #include "chdb_node.h"
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <process.h>
+#else
 #include <dlfcn.h>
 #include <pthread.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -305,7 +316,38 @@ static void waitForEngineCalls() {
 
 // libuv gives its pool threads 8 MiB of stack, and a query run on a helper
 // thread should not get less than one run on the async path.
-static bool startEngineThread(pthread_t & thread, void * (*run)(void *), void * argument) {
+#ifdef _WIN32
+using EngineThread = HANDLE;
+
+struct EngineThreadStart {
+  void * (*run)(void *);
+  void * argument;
+};
+
+static unsigned __stdcall engineThreadMain(void * raw) {
+  const std::unique_ptr<EngineThreadStart> start(static_cast<EngineThreadStart *>(raw));
+  start->run(start->argument);
+  return 0;
+}
+
+static bool startEngineThread(EngineThread & thread, void * (*run)(void *), void * argument) {
+  auto start = std::make_unique<EngineThreadStart>(EngineThreadStart{run, argument});
+  const uintptr_t handle = _beginthreadex(nullptr, 8u << 20, engineThreadMain, start.get(),
+                                          STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+  if (!handle) return false;
+  start.release();
+  thread = reinterpret_cast<HANDLE>(handle);
+  return true;
+}
+
+static void joinEngineThread(EngineThread thread) {
+  WaitForSingleObject(thread, INFINITE);
+  CloseHandle(thread);
+}
+#else
+using EngineThread = pthread_t;
+
+static bool startEngineThread(EngineThread & thread, void * (*run)(void *), void * argument) {
   pthread_attr_t attr;
   if (pthread_attr_init(&attr) != 0) return false;
   pthread_attr_setstacksize(&attr, 8u << 20);
@@ -313,6 +355,11 @@ static bool startEngineThread(pthread_t & thread, void * (*run)(void *), void * 
   pthread_attr_destroy(&attr);
   return started;
 }
+
+static void joinEngineThread(EngineThread thread) {
+  pthread_join(thread, nullptr);
+}
+#endif
 
 class ScalarFunctionHost {
   // A synchronous call handed to a helper thread. It lives on the JS thread's
@@ -420,7 +467,7 @@ public:
     }};
     beginEngineCall();
     std::unique_lock<std::mutex> lock(mu_);
-    pthread_t temporary;
+    EngineThread temporary;
     bool onTemporary = false;
     if (!helperBusy_ && (helperStarted_ || startHelperLocked())) {
       helperBusy_ = true;
@@ -450,7 +497,7 @@ public:
     }
     --servicing_;
     lock.unlock();
-    if (onTemporary) pthread_join(temporary, nullptr);
+    if (onTemporary) joinEngineThread(temporary);
     if (failure) std::rethrow_exception(failure);
     if constexpr (!std::is_void_v<Result>) return std::move(*result);
   }
@@ -484,7 +531,7 @@ public:
       helperStopping_ = true;
     }
     helperWake_.notify_one();
-    pthread_join(helper_, nullptr);
+    joinEngineThread(helper_);
   }
 
 private:
@@ -621,7 +668,7 @@ private:
   bool runningInline_ = false;
   int servicing_ = 0;
   size_t liveFunctions_ = 0;
-  pthread_t helper_;
+  EngineThread helper_;
   std::condition_variable helperWake_;  // the helper waits here for a call
   EngineCall * helperCall_ = nullptr;
   bool helperStarted_ = false;
@@ -814,13 +861,18 @@ static void hard_close_all() {
 // second call from here locks that mutex after its destructor ran, which macOS
 // reports as "mutex lock failed: Invalid argument" and aborts. So the exit
 // paths call it once between them.
+//
+// Windows has no backstop. A DLL's atexit handlers run when the process
+// detaches from it, after every other thread was ended, so closing a
+// connection there would wait for engine threads that are gone. libchdb.dll
+// needs none: it runs no teardown of its own when the process exits.
 static std::atomic<bool> g_exit_shutdown_called{false};
 
 static void shutdown_engine_once() {
   if (!g_exit_shutdown_called.exchange(true)) (void)chdb_shutdown();
 }
 
-static void shutdown_on_process_exit() {
+[[maybe_unused]] static void shutdown_on_process_exit() {
   // No JS thread runs scalar functions anymore. Fail the calls waiting for
   // one, or the queries making them, and the closes below, never end. Then
   // let a synchronous call still on a helper thread finish with its
@@ -829,6 +881,12 @@ static void shutdown_on_process_exit() {
   waitForEngineCalls();
   hard_close_all();
   shutdown_engine_once();
+}
+
+static void register_exit_backstop() {
+#ifndef _WIN32
+  std::atexit(shutdown_on_process_exit);
+#endif
 }
 
 // Set at the first connect. Guarded by g_reg_mu: both callers hold it.
@@ -877,7 +935,7 @@ static void close_for_env(napi_env owner) {
 
 static void ensure_atexit() {
   if (!g_atexit_registered) {
-    std::atexit(shutdown_on_process_exit);
+    register_exit_backstop();
     g_atexit_registered = true;
   }
 }
@@ -3203,12 +3261,22 @@ static const ScalarFunctionAbi & scalarFunctionAbi() {
     // Look in the library that provides chdb_connect rather than anywhere in
     // the process, which can hold another libchdb. The handle stays open:
     // libchdb is never unloaded anyway.
+#ifdef _WIN32
+    // chdb.h declares chdb_connect dllimport on Windows, so this is its address
+    // in libchdb.dll and not that of a jump in the addon.
+    HMODULE library = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(&chdb_connect), &library)) return found;
+    const auto symbol = [library](const char * name) { return GetProcAddress(library, name); };
+#else
     Dl_info info;
     if (!dladdr(reinterpret_cast<void *>(&chdb_connect), &info) || !info.dli_fname) return found;
     void * library = dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
     if (!library) return found;
-    found.create = reinterpret_cast<decltype(found.create)>(dlsym(library, "chdb_create_scalar_function"));
-    found.drop = reinterpret_cast<decltype(found.drop)>(dlsym(library, "chdb_drop_scalar_function"));
+    const auto symbol = [library](const char * name) { return dlsym(library, name); };
+#endif
+    found.create = reinterpret_cast<decltype(found.create)>(symbol("chdb_create_scalar_function"));
+    found.drop = reinterpret_cast<decltype(found.drop)>(symbol("chdb_drop_scalar_function"));
     if (!found.create || !found.drop) found = {};
     return found;
   }();
@@ -4173,14 +4241,29 @@ Napi::Value ExitTeardownWrapper(const Napi::CallbackInfo &info) {
   }
   if (started) {
     if (busy)
-      std::atexit(shutdown_on_process_exit);
+      register_exit_backstop();
     else
       shutdown_engine_once();
   }
   return info.Env().Undefined();
 }
 
+#ifdef _WIN32
+// Node unloads an addon when the last environment that loaded it ends, so a
+// Worker that alone used chDB would take this module and libchdb.dll away from
+// under the engine's threads. Keep both loaded until the process ends.
+static void pinThisModule() {
+  HMODULE self = nullptr;
+  GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                     reinterpret_cast<LPCWSTR>(&pinThisModule), &self);
+}
+#endif
+
 Napi::Object Init(Napi::Env env, Napi::Object exports) {
+#ifdef _WIN32
+  pinThisModule();
+#endif
+
   // Export the functions
   exports.Set("Query", Napi::Function::New(env, outsideScalarFunction<QueryWrapper>));
   exports.Set("QueryWithParams", Napi::Function::New(env, outsideScalarFunction<QueryWithParamsWrapper>));

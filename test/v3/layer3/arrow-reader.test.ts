@@ -7,6 +7,9 @@ function batch(values: number[]) {
   return new Table({ x: vectorFromArray(values, new Int32()) }).batches[0]!
 }
 
+// A child process loads the engine first, which can take seconds on Windows.
+const CHILD_TIMEOUT = 25_000
+
 describe('registerArrowReader — bounded C Stream input', () => {
   it('can abort registration before a network-backed first batch arrives', async () => {
     const session = new Session()
@@ -66,7 +69,7 @@ describe('registerArrowReader — bounded C Stream input', () => {
       })().catch(e => { console.error(e); process.exitCode = 1; });
     `
     const child = spawnSync(process.execPath, ['-e', script], {
-      cwd: process.cwd(), encoding: 'utf8', timeout: 5_000,
+      cwd: process.cwd(), encoding: 'utf8', timeout: CHILD_TIMEOUT,
     })
     expect(child.error).toBeUndefined()
     expect(child.status).toBe(0)
@@ -244,7 +247,7 @@ describe('registerArrowReader — bounded C Stream input', () => {
       })().catch(e => { console.error(e); process.exitCode = 1; });
     `
     const child = spawnSync(process.execPath, ['-e', script], {
-      cwd: process.cwd(), encoding: 'utf8', timeout: 5_000,
+      cwd: process.cwd(), encoding: 'utf8', timeout: CHILD_TIMEOUT,
     })
     expect(child.error).toBeUndefined()
     expect(child.status).toBe(0)
@@ -269,7 +272,7 @@ describe('registerArrowReader — bounded C Stream input', () => {
       })().catch(e => { console.error(e); process.exitCode = 1; });
     `
     const child = spawnSync(process.execPath, ['-e', script], {
-      cwd: process.cwd(), encoding: 'utf8', timeout: 5_000,
+      cwd: process.cwd(), encoding: 'utf8', timeout: CHILD_TIMEOUT,
     })
     expect(child.error).toBeUndefined()
     expect(child.status).toBe(0)

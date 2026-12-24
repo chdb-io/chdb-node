@@ -28,6 +28,7 @@ const PLATFORMS = [
   '@chdb/lib-darwin-x64',
   '@chdb/lib-linux-arm64-gnu',
   '@chdb/lib-linux-x64-gnu',
+  '@chdb/lib-win32-x64',
 ]
 
 const shell = readFileSync(join(root, 'update_libchdb.sh'), 'utf8')
@@ -81,7 +82,7 @@ for (const name of PLATFORMS) {
 }
 for (const name of Object.keys(optional)) {
   if (name.startsWith('@chdb/lib-') && !PLATFORMS.includes(name)) {
-    fail(`package.json pins ${name}, which is not one of the four platforms this ` +
+    fail(`package.json pins ${name}, which is not one of the five platforms this ` +
          `script knows about — add it here if it is real`)
   }
 }

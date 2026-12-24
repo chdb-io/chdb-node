@@ -414,6 +414,14 @@ The ETag is the version number. Replacing against `v7` means creating
 `rename`. Immutable objects use the same `link(2)` primitive for
 create-if-absent.
 
+On Windows a symlink needs administrator rights or Developer Mode, so `head.json`
+is a second hard link to the current version file there, and the highest version
+in the chain is the current one.
+
+Object ids and keys that Windows changes or reserves, such as `a.`, `a:b` or `NUL`,
+are refused there. Two object ids that differ only in case are one object on
+Windows, and on macOS with its default file system.
+
 A fixture written by another binding has a plain `head.json`, which reads fine
 (the ETag is then a content digest) and is adopted into the chain on the first
 replace. A plain-file reader continues to see a correct `head.json` through the
@@ -724,7 +732,7 @@ this package:
 
 1. Publish `@chdb/lib-<platform>` packages built from a tree that binds the
    durable ABI. `optionalDependencies` and `update_libchdb.sh` already name
-   `26.11.2-rc.3.1`, and the release workflow derives the subpackage version
+   `26.12.1-rc.1.1`, and the release workflow derives the subpackage version
    from the latter — but this version has not yet been published on npm. The
    currently published rc.2.1 packages do not contain the rc.3 ownership fix.
 

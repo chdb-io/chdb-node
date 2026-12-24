@@ -24,6 +24,33 @@ describe('engine process teardown (chdb-node#97)', () => {
     expect(child.stderr).toBe('')
   }, 20_000)
 
+  // Node unloads an addon when the only environment that loaded it ends. On
+  // Windows that took libchdb.dll away from under the engine's threads.
+  it('survives the end of a worker that alone had loaded chdb', () => {
+    const entry = join(process.cwd(), 'index.js')
+    const worker = `
+      const { query } = require(${JSON.stringify(entry)});
+      if (query('SELECT 1', 'CSV').trim() !== '1') process.exit(1);
+    `
+    const script = `
+      const { Worker } = require('node:worker_threads');
+      new Worker(${JSON.stringify(worker)}, { eval: true }).once('exit', (code) => {
+        if (code !== 0) process.exit(code);
+        setTimeout(() => {
+          process.stdout.write(require(${JSON.stringify(entry)}).query('SELECT 42', 'CSV'));
+        }, 1000);
+      });
+    `
+    const child = spawnSync(process.execPath, ['-e', script], {
+      encoding: 'utf8',
+      timeout: 25_000,
+    })
+    expect(child.error).toBeUndefined()
+    expect(child.status, child.stderr).toBe(0)
+    expect(child.stdout.trim()).toBe('42')
+    expect(child.stderr).toBe('')
+  }, 30_000)
+
   // Up to chdb-core v26.11.0-rc.1, chdb_shutdown() refused once a MergeTree
   // table had been used: the background executors outlived the last
   // connection, and rc.1 printed "chDB global pool shutdown refused" and

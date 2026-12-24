@@ -52,6 +52,7 @@ import type {
   Connection,
 } from "./connection";
 import { makeChdbExtension, type ChdbExtension } from "./extension";
+import { REMOVE_TREE } from "../remove-tree";
 
 /**
  * Wrap a chdb-node native Session call so any thrown error is reshaped
@@ -134,9 +135,10 @@ const rootRequire = require("../../index.js") as {
     arch: string;
     napi?: number;
   };
+  _removeWhenClosed(dir: string, remove: () => void): void;
 };
 
-const { Session: SessionCtor, version } = rootRequire;
+const { Session: SessionCtor, version, _removeWhenClosed } = rootRequire;
 
 // ---------------------------------------------------------------------------
 // :memory: refcounted shared dir — libchdb binds exactly one data dir per
@@ -164,11 +166,7 @@ function releaseMemoryDir(): void {
     const dir = memoryDir;
     memoryDir = null;
     memoryRefs = 0;
-    try {
-      rmSync(dir, { recursive: true, force: true });
-    } catch {
-      /* best-effort */
-    }
+    _removeWhenClosed(dir, () => rmSync(dir, REMOVE_TREE));
   }
 }
 

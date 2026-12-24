@@ -6,6 +6,9 @@ npm
 /user_defined
 .vscode/
 libchdb.so
+libchdb.dll
+libchdb.dll.a
+chdb.lib
 chdb.h
 chdb.hpp
 

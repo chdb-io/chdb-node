@@ -59,6 +59,14 @@ case "$(uname -s)" in
       fail $'expected "@loader_path/libchdb.so" load command; got:\n'"$loads"
     fi
     ;;
+  MINGW*|MSYS*|CYGWIN*)
+    # A PE import table holds bare DLL names, never paths, so there is nothing
+    # build-machine-absolute to find. What has to hold is that the addon imports
+    # libchdb.dll and that the DLL is in the addon's own directory, where
+    # Windows looks for it.
+    grep -aq 'libchdb\.dll' "$NODE_FILE" || fail 'the addon does not import "libchdb.dll"'
+    [ -f "$(dirname "$NODE_FILE")/libchdb.dll" ] || fail "no libchdb.dll beside $NODE_FILE"
+    ;;
   *)
     fail "unsupported OS $(uname -s)"
     ;;

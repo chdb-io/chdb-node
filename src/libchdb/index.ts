@@ -19,8 +19,9 @@
  *
  * The library file is named `libchdb.so` on every platform this package
  * publishes, macOS included — the platform packages copy it under that name
- * rather than renaming per platform. `libchdb.dylib` is still accepted, since
- * a locally built or hand-placed copy may use the platform-conventional name.
+ * rather than renaming per platform — except Windows, where it is
+ * `libchdb.dll`. `libchdb.dylib` is still accepted, since a locally built or
+ * hand-placed copy may use the platform-conventional name.
  */
 
 import { existsSync, statSync } from 'fs'
@@ -29,7 +30,8 @@ import { createRequire } from 'module'
 import { ChdbPlatformUnsupportedError } from '../errors'
 
 /** Names to look for inside a candidate directory, in order. */
-const LIBRARY_NAMES = ['libchdb.so', 'libchdb.dylib'] as const
+const LIBRARY_NAMES: readonly string[] =
+  process.platform === 'win32' ? ['libchdb.dll'] : ['libchdb.so', 'libchdb.dylib']
 
 /** Same table as the native loader; kept here so this module imports nothing from it. */
 const PLATFORM_PACKAGES: Readonly<Record<string, string>> = {
@@ -37,6 +39,7 @@ const PLATFORM_PACKAGES: Readonly<Record<string, string>> = {
   'darwin-x64': '@chdb/lib-darwin-x64',
   'linux-x64': '@chdb/lib-linux-x64-gnu',
   'linux-arm64': '@chdb/lib-linux-arm64-gnu',
+  'win32-x64': '@chdb/lib-win32-x64',
 }
 
 export interface ResolveLibchdbOptions {
@@ -130,10 +133,10 @@ export function resolveLibchdb(options: ResolveLibchdbOptions = {}): LibchdbLoca
   tried.push(repoRoot)
 
   const hint =
-    process.platform === 'win32'
-      ? 'Windows is not supported; use WSL2.'
-      : pkg
-        ? `Expected optional dependency ${pkg}, or set CHDB_LIBCHDB_PATH.`
+    pkg
+      ? `Expected optional dependency ${pkg}, or set CHDB_LIBCHDB_PATH.`
+      : process.platform === 'win32'
+        ? `On Windows chdb supports x64 only, and this Node.js is ${process.arch}.`
         : `Platform ${key} is not supported.`
   throw new ChdbPlatformUnsupportedError(
     `chdb: could not locate libchdb for ${key}. ${hint} Tried: ${tried.join('; ')}`,

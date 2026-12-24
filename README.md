@@ -19,8 +19,9 @@ npm i chdb
 
 Prebuilt native binaries ship as per-platform subpackages (`@chdb/lib-*`,
 resolved via `optionalDependencies`) — no local compilation, no `node-gyp`, no
-Python. First-batch platforms: Linux x64/arm64 (glibc) and macOS x64/arm64.
-Windows is not supported (use WSL2).
+Python. Platforms: Linux x64/arm64 (glibc), macOS x64/arm64 and Windows x64.
+Windows needs Windows 10 1607 or Windows Server 2016, or later, and a CPU with
+AVX2; Node.js for ARM64 Windows is not supported.
 
 ### Usage
 
@@ -157,12 +158,12 @@ somewhere later.
 See the [Arrow guide](docs/arrow.md) for examples, lifecycle rules, and the
 difference between direct C Data/C Stream and the existing Arrow IPC path.
 The direct APIs require chdb-core v26.11.0-rc.3 or newer. This release pins
-v26.11.2-rc.3 and packages its native library for each supported platform.
+v26.12.1-rc.1 and packages its native library for each supported platform.
 
 ### Scalar functions written in JavaScript
 
 `registerScalarFunction` makes a JS function callable from SQL. It needs
-chdb-core v26.11.2-rc.3 or newer, the engine this release pins. An older
+chdb-core v26.11.2-rc.3 or newer; this release pins v26.12.1-rc.1. An older
 libchdb still loads and runs everything else; registering then throws
 `ChdbBinaryVersionMismatchError` (`CHDB_ABI`).
 
@@ -323,7 +324,7 @@ and the sync policy with `@clickhouse/client`.
 > is injected; Node callers get a default engine over this package's own addon
 > from `chdb/durable/node`.
 >
-> Requires an engine exporting the durable ABI — currently `26.11.2-rc.3`.
+> Requires an engine exporting the durable ABI — currently `26.12.1-rc.1`.
 > Compatibility is a floor rather than an equality: an object records
 > `min_reader` and `backup_format`, and any engine at or above that floor opens
 > it. An object written by `26.7.2-rc.2` stays readable on `26.7.3` and later.
@@ -417,3 +418,6 @@ npm run build            # node-gyp build + fix loader path + tsc (dist)
 npm run test:all         # v2 (mocha) + v3 (vitest)
 npm run build:platform   # package this platform's @chdb/lib-* subpackage
 ```
+
+On Windows run these in Git Bash, with Python 3.11 and the C++ workload of Visual
+Studio 2022. Visual Studio 2026 also needs `npm install --no-save node-gyp@12`.
